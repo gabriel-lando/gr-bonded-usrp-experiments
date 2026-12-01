@@ -1486,7 +1486,7 @@ Five causes, in the order they were found:
    tracked alignment stays put for whole sessions.
 4. **The PHY front-end.** The fused Schmidl-Cox block (`sync_short_fused`)
    existed only as uncommitted work in `~/deps/gr-ieee802-11-perf`; it is
-   now the second commit of `bench/gr-ieee802-11-perf.patch`, built on both
+   now part of `bench/gr-ieee802-11-perf.patch`, built on both
    machines into `~/deps/ieee-perf-install`, and `wifi_bonded_rx.py` picks
    it automatically. PHY alone: 70 → 194 MS/s at 5 % duty.
 5. **Drive level.** At 80 MHz the frames reach the receiver with 28 dB SNR
@@ -1626,4 +1626,40 @@ message queue limit, which otherwise drops PDUs beyond 8192).
   upstream problem, not ours.
 - `demo_throughput.sh`: 1 radio at 45 MHz vs 2 radios at 60 MHz (and 80
   with `WITH_80=1`) with a summary; first run 90.6 vs 120.9 Mb/s (+34 %).
+
+**2026-12-01: receiver CPU at 80 MHz.** Machine 2
+receiving at 80 MHz under full load took in only ~38 of 50 MS/s per radio
+(`BONDED_RX_PROFILE=1`: `served` 37–38, the ring growing to its 4 s cap,
+then blocks dropped), with ~25 % of the CPU idle. `BONDED_PROFILE=1` showed
+why: the reconstructor's call took ~0.22 ms whatever its size (dispatching
+and joining the worker threads), and under load sync_short frees its output
+a frame at a time, so it ran ~4500 calls a second of ~14k samples instead
+of ~2800 of ~28k, and its calling thread saturated at ~61 MS/s of output.
+More reconstructor threads (5, 6, 8) did not help (or hurt).
+
+- The reconstructor's output chunk now scales with the rate (~0.8 ms, a
+  power of two from 8192 to 65536; 64k at 80 MHz): 120 -> 134 Mb/s.
+- `bonded_source` `outputs_per_radio=1`: no zero-filled second port per
+  radio, no null sinks (~0.2 core).
+- `sync_long` keeps its own 320-sample delay line when its second input is
+  left unconnected: no delay block (a copy of every sample, 0.4–0.5 core);
+  decoded payloads identical (hash) on three captures.
+- `mac` printed "pdu len" with `std::endl` for every frame (300k flushed
+  lines per run); removed.
+- Tried and dropped: shorter reconstructor filters (`8/overlap` crossfade
+  taps, 12-tap resampler prototype): ±10 % on the reconstructor alone, not
+  monotonic, at a cost in signal quality; 3 decoding threads (130 vs 134).
+
+Results (load 180, 64-QAM 3/4): M1 -> M2 133.9 and 134.3 Mb/s (before
+~116, 101–121 over six runs); M2 -> M1 145.8 (before 129.9); 60 MHz 125.1
+(the theoretical maximum) and 122.6; 1 + 1 at 45 MHz unchanged (87.6 with
+and without these changes that day). They were tried on a branch without
+installing it, which `throughput_test.sh` still allows:
+`LIB_ENV="IEEE_PERF_PREFIX=<prefix> BONDED_USRP_PYTHON_DIR=<build>/python/bonded_usrp/bindings" REMOTE_DIR=<experiments checkout> ./throughput_test.sh`.
+
+The gr-ieee802-11 patch was then folded into one commit with only what the
+link needs (the stock `sync_short` change dropped: the fused block replaces
+it); decoded frames match the eleven-commit build on the offline vectors
+(64-QAM 3/4 with 50 kHz CFO; BPSK at 6 dB SNR with 100 kHz CFO), with and
+without `sync_long`'s own delay line.
 

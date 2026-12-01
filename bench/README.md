@@ -62,17 +62,20 @@ bench/replay_probe.sh /tmp/rec40 40e6 /tmp/replay40.log --freq 2.484e9
 
 ## gr-ieee802-11 patch
 
-`gr-ieee802-11-perf.patch` holds the gr-ieee802-11 performance commits, as
-one `git am` series meant for a fork and an upstream PR (nine commits):
-the phasor frequency correction; `sync_short_fused`, the fused Schmidl-Cox
-front-end that decoding at 80 MHz needs, and its block-wise buffering;
-decoding frames in parallel in `decode_mac`; frame_equalizer and sync_long
-per-symbol overheads (twice); the mapper's bit-level TX steps; and the
-Viterbi decoder (AVX2 butterfly, chosen at run time); and an optional power
-gate in `sync_short_fused` against steady tones. Every change but the gate
-(off by default) keeps the decoded or transmitted bits identical. It applies to
-gr-ieee802-11 `maint-3.10` (ad0598e). To build it into a separate prefix,
-leaving the system install alone:
+`gr-ieee802-11-perf.patch` is one commit (`git am`) with the gr-ieee802-11
+changes the bonded link needs, meant for a fork and an upstream PR:
+`sync_short_fused`, the fused Schmidl-Cox front-end that decoding at 80 MHz
+needs, with an optional power gate against steady tones; the phasor
+frequency correction and fewer per-frame and per-symbol overheads in
+`sync_long` and `frame_equalizer`; `sync_long` keeping its own 320-sample
+delay line when its second input is left unconnected; decoding frames in
+parallel in `decode_mac`; the Viterbi decoder (AVX2 butterfly, chosen at run
+time); the mapper's bit-level TX steps; and `mac` no longer printing every
+received frame. The stock `sync_short` is left as it is, since the fused
+block replaces it. Every change but the gate (off by default) keeps the
+decoded or transmitted bits identical. It applies to gr-ieee802-11
+`maint-3.10` (ad0598e). To build it into a separate prefix, leaving the
+system install alone:
 
 ```bash
 git clone -b maint-3.10 https://github.com/bastibl/gr-ieee802-11 ~/deps/gr-ieee802-11-perf
@@ -114,8 +117,8 @@ in the sample index.
    `pmt::string_to_symbol("wifi_start")` (global-lock intern) on every symbol,
    including the ~360 skipped ones per detection.
 
-Fix (first commit of `gr-ieee802-11-perf.patch`, branch `phy-perf` in the
-worktree `~/deps/gr-ieee802-11-perf` on Machine 1): advance a phasor by one complex multiply per
+Fix (now in `gr-ieee802-11-perf.patch`; for `sync_short`, in
+`sync_short_fused`): advance a phasor by one complex multiply per
 sample, re-anchored to the exact `exp` every 512 samples; hoist the constant
 `exp(-beta)` and the interned symbol. Decode counts are identical to the
 original down to 6 dB SNR with 100 kHz CFO.
@@ -126,7 +129,7 @@ original down to 6 dB SNR with 100 kHz CFO.
   `--min-buf 262144` and `--max-noutput-items` 0/32768/131072).
 - The Schmidl-Cox front-end alone (~10 generic GNU Radio blocks) tops out at
   **~93 MS/s** with every thread at 40–60% — the cost of chaining many tiny
-  blocks. That is what `sync_short_fused` (below, second commit) removes.
+  blocks. That is what `sync_short_fused` (in the patch) removes.
 - On dense channels `frame_equalizer` is again ~99% (67 MS/s at 70% duty);
   next candidates there are the LS `equalize()` and the per-symbol tag lookup.
 - Not yet measured live: the bonded reconstructor's own two ~99% threads share

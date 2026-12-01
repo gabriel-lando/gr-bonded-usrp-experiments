@@ -21,6 +21,7 @@
 #             default 22,35 for Machine 2's pair, empty = RX_GAIN_DB for both)
 #   TX_A TX_B RX_A RX_B  radio serials (A = lower half / the one radio); defaults per DIRECTION
 #   RX_COUNT [1]  0 = the receiver does not count frames (rx_fps empty; saves CPU at 80 MHz)
+#   LIB_ENV="VAR=val ..."  exported on both ends before the libraries load (other builds)
 #   RX_EXTRA="..."  more wifi_tun_link.py arguments for the receiver (e.g. --rx-capture FILE)
 #   PERF [1]  both ends load the patched gr-ieee802-11 (bench/use_perf_build.sh);
 #             0 = the system (stock) build, receiver with the stock front-end
@@ -130,8 +131,10 @@ done
 on local "./tun_ctl.sh up $TUN $M1_IP/24" >/dev/null || exit 1
 on "$REMOTE" "./tun_ctl.sh up $TUN $M2_IP/24" >/dev/null || exit 1
 
-TX_PRE=""
-[ "$PERF" = 1 ] && TX_PRE="source bench/use_perf_build.sh;"
+# LIB_ENV="VAR=val ..." is exported on both ends before the libraries load,
+# e.g. IEEE_PERF_PREFIX=... BONDED_USRP_PYTHON_DIR=... to try other builds.
+TX_PRE="${LIB_ENV:+export $LIB_ENV;}"
+[ "$PERF" = 1 ] && TX_PRE="$TX_PRE source bench/use_perf_build.sh;"
 RX_PRE="$TX_PRE"
 [ -n "${RX_ENV:-}" ] && RX_PRE="$RX_PRE export $RX_ENV;"
 FRONTEND=$([ "$PERF" = 1 ] && echo auto || echo blocks)

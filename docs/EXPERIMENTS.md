@@ -347,17 +347,20 @@ preamble, 680 idle samples between frames): 41.7 Mb/s per 20 MHz, so 93.8 at
 | 2 + 2, 40 MHz | M1 → M2 | 82.3 | 1.4 % (100) |
 | 2 + 2, 60 MHz | M1 → M2 | **118–121** (stock PHY 21: the receiver falls behind) | 0.0–0.7 % (140) |
 | 2 + 2, 60 MHz | M2 → M1 | **124.9** | 0.3 % (140), 0.8 % (100) |
-| 2 + 2, 80 MHz | M1 → M2 | **119–121** (receiver CPU-bound) | 4–9 % (160), 0.0 % (120) |
-| 2 + 2, 80 MHz | M2 → M1 | **129.9** (TX amplitude 0.4; 123.8 at 0.3) | 2.9 % (180) |
+| 2 + 2, 80 MHz, before 2026-12-01 | M1 → M2 | 101–121 (receiver CPU-bound) | 4–9 % (160), 0.0 % (120) |
+| 2 + 2, 80 MHz, before 2026-12-01 | M2 → M1 | 129.9 (TX amplitude 0.4; 123.8 at 0.3) | 2.9 % (180) |
+| 2 + 2, 80 MHz | M1 → M2 | **133.9–134.3** | 4.6–4.9 % (180) |
+| 2 + 2, 80 MHz | M2 → M1 | **145.8** (TX amplitude 0.4) | 2.6 % (180) |
 | 2 TX → 1 RX, 40 MHz | M1 → M2 | 69.8 (power gate; ~33 without) | 0.3 % (70) |
 | 1 TX → 2 RX, 40 MHz | M1 → M2 | 13–51 (varies per session) | 27–80 % (70) |
 
 Offered above capacity, the excess waits in the flowgraph and arrives after
 the sender stops, so the loss there is still real packet loss.
 
-Machine 2 receiving at 80 MHz is short of CPU (blocks dropped in
-`bonded_source`, `stepped over … gap(s)` in the log); Machine 1 receiving
-drops almost nothing, and there the loss is 64-QAM at its SNR limit. The
+Machine 2 receiving at 80 MHz was short of CPU (blocks dropped in
+`bonded_source`, `stepped over … gap(s)` in the log) until the receiver
+changes of 2026-12-01 (`LAB_NOTES.md` §19); Machine 1 receiving drops almost
+nothing, and there the loss is 64-QAM at its SNR limit. The
 2 + 2 lines use `RX_A=30DBC3D RX_B=30B56D6 RX_GAIN_PLAN=22,35` for Machine 2
 (see §8 and `LAB_NOTES.md` §19).
 

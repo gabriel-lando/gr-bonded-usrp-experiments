@@ -22,6 +22,9 @@ def main():
     p.add_argument('--rate', type=float, required=True, help='sample rate of the recording')
     p.add_argument('--frontend', choices=('blocks', 'fused'), default='blocks')
     p.add_argument('--seconds', type=float, default=10.0, help='seconds of signal to decode')
+    p.add_argument('--own-delay', action='store_true',
+                   help='sync_long with one input, keeping its own delay line '
+                        '(a patched build that allows it), instead of a delay block')
     p.add_argument('--src-buffer', type=int, default=0,
                    help='min output buffer (items) of the source, as a live radio source '
                         'has (wifi_tun_link: 262144); 0 = GNU Radio default')
@@ -54,15 +57,18 @@ def main():
         tb.connect(macc, (ss, 1))
         tb.connect(d16, (ss, 0))
         tb.connect(div, (ss, 2))
-    dl = blocks.delay(gr.sizeof_gr_complex, 320)
     sl = ieee802_11.sync_long(320, False, False)
     s2v = blocks.stream_to_vector(gr.sizeof_gr_complex, 64)
     f = fft.fft_vcc(64, True, window.rectangular(64), True, 1)
     eq = ieee802_11.frame_equalizer(ieee802_11.Equalizer(0), 2.484e9, args.rate, False, False)
     dm = ieee802_11.decode_mac(False, False)
     store = blocks.message_debug()
-    tb.connect(ss, dl, (sl, 1))
-    tb.connect(ss, (sl, 0))
+    if args.own_delay:
+        tb.connect(ss, (sl, 0))
+    else:
+        dl = blocks.delay(gr.sizeof_gr_complex, 320)
+        tb.connect(ss, dl, (sl, 1))
+        tb.connect(ss, (sl, 0))
     tb.connect(sl, s2v, f, eq, dm)
     tb.msg_connect((dm, 'out'), (store, 'store'))
     t0 = time.monotonic()

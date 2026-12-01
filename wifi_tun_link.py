@@ -39,6 +39,18 @@ ENCODING_NAMES = [
 ]
 
 
+def load_bonded_usrp():
+    """gr-bonded-usrp: the installed module, or a build tree's bindings when
+    BONDED_USRP_PYTHON_DIR names them (to try a branch without installing)."""
+    path = os.environ.get('BONDED_USRP_PYTHON_DIR')
+    if path:
+        sys.path.insert(0, path)
+        import bonded_usrp_python
+        return bonded_usrp_python
+    from gnuradio import bonded_usrp
+    return bonded_usrp
+
+
 class FrameGap(gr.basic_block):
     """Passes the PHY's frames through with at least `gap` zeros after each.
 
@@ -186,7 +198,7 @@ class TunTx(gr.top_block):
                   f"at {fc / 1e6:.3f} MHz, gain {args.tx_gain}")
             self.connect(self.scale, self.fill, self.sink)
         else:
-            from gnuradio import bonded_usrp
+            bonded_usrp = load_bonded_usrp()
             per_radio, off = rate * 5 / 8, rate * 12 / 64
             self.split = bonded_usrp.ofdm_splitter(rate, per_radio, -off, off, 64, 16, 8,
                                                    "packet_len")
@@ -221,24 +233,31 @@ class TunRx(gr.top_block):
                   f"at {fc / 1e6:.3f} MHz, gain {args.rx_gain_db} dB")
             head = self.src
         else:
-            from gnuradio import bonded_usrp
+            bonded_usrp = load_bonded_usrp()
             overlap = 0.25 * rate
             per_radio = 0.5 * (rate + overlap)
             off = 0.5 * (per_radio - overlap)
-            self.src = bonded_usrp.bonded_source(
-                f"{args.serial_a},{args.serial_b}", per_radio, fc, args.rx_gain_db,
-                "external", "external", False, 5.0, 1.0, "A:B", f"{fc - off},{fc + off}",
-                "num_recv_frames=512,recv_frame_size=8192", args.rx_gain_plan)
-            self.nulls = [blocks.null_sink(gr.sizeof_gr_complex) for _ in range(2)]
-            self.connect((self.src, 1), self.nulls[0])
-            self.connect((self.src, 3), self.nulls[1])
+            src_args = (f"{args.serial_a},{args.serial_b}", per_radio, fc, args.rx_gain_db,
+                        "external", "external", False, 5.0, 1.0, "A:B", f"{fc - off},{fc + off}",
+                        "num_recv_frames=512,recv_frame_size=8192", args.rx_gain_plan)
+            try:
+                # One port per radio: the radios stream one channel, and a
+                # second port per radio would only carry zeros to null sinks.
+                self.src = bonded_usrp.bonded_source(*src_args, 1)
+                ports = (0, 1)
+            except TypeError:  # a gr-bonded-usrp without outputs_per_radio
+                self.src = bonded_usrp.bonded_source(*src_args)
+                ports = (0, 2)
+                self.nulls = [blocks.null_sink(gr.sizeof_gr_complex) for _ in range(2)]
+                self.connect((self.src, 1), self.nulls[0])
+                self.connect((self.src, 3), self.nulls[1])
             # dc_time_constant: neither radio's DC correction reaches the
             # channel centre, where a one-radio transmitter's LO leakage sits;
             # between frames that tone false-triggers sync_short continuously.
             self.recon = bonded_usrp.overlap_reconstructor(per_radio, rate, rate, overlap,
                                                            -off, off, args.rx_dc_tau)
-            self.connect((self.src, 0), (self.recon, 0))
-            self.connect((self.src, 2), (self.recon, 1))
+            self.connect((self.src, ports[0]), (self.recon, 0))
+            self.connect((self.src, ports[1]), (self.recon, 1))
             gains = args.rx_gain_plan or f"{args.rx_gain_db:g}"
             print(f"[rx] 2 radios {args.serial_a},{args.serial_b}: {per_radio / 1e6:g} MS/s "
                   f"each at {fc / 1e6:.3f} MHz -/+ {off / 1e6:g} MHz, gain {gains} dB")
@@ -281,15 +300,21 @@ class TunRx(gr.top_block):
             self.connect(self.ma_cc, (self.sync_short, 1))
             self.connect(self.c2mag_sq, self.ma_ff, (self.divide, 1))
             self.connect(self.divide, (self.sync_short, 2))
-        self.delay_sync = blocks.delay(gr.sizeof_gr_complex, sync_length)
         self.sync_long = ieee802_11.sync_long(sync_length, False, False)
+        # A sync_long that accepts one input keeps its own delay line (patched
+        # build): no delay block copying every sample into another buffer.
+        own_delay = self.sync_long.input_signature().min_streams() == 1
         self.s2v = blocks.stream_to_vector(gr.sizeof_gr_complex, 64)
         self.ofdm_fft = fft.fft_vcc(64, True, window.rectangular(64), True, 1)
         self.equalizer = ieee802_11.frame_equalizer(
             ieee802_11.Equalizer(args.chan_est), fc, rate, False, False)
         self.decode_mac = ieee802_11.decode_mac(False, False)
-        self.connect(self.sync_short, self.delay_sync, (self.sync_long, 1))
-        self.connect(self.sync_short, (self.sync_long, 0))
+        if own_delay:
+            self.connect(self.sync_short, (self.sync_long, 0))
+        else:
+            self.delay_sync = blocks.delay(gr.sizeof_gr_complex, sync_length)
+            self.connect(self.sync_short, self.delay_sync, (self.sync_long, 1))
+            self.connect(self.sync_short, (self.sync_long, 0))
         self.connect(self.sync_long, self.s2v, self.ofdm_fft, self.equalizer, self.decode_mac)
 
         self.mac = ieee802_11.mac(args.src_mac, args.dst_mac, args.bss_mac)

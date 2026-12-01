@@ -1,199 +1,76 @@
-From 07499b6189225a3d9911c6fe5cba7d445a9b4395 Mon Sep 17 00:00:00 2001
+From cd479c631015fc8193d79336a50d8fc5d933d841 Mon Sep 17 00:00:00 2001
 From: Gabriel Lando <gabriellando@hotmail.com>
-Date: Tue, 20 Oct 2026 18:56:07 +0000
-Subject: [PATCH 1/9] Replace per-sample exp() with phasor recurrence in RX hot
- paths
+Date: Tue, 1 Dec 2026 16:34:44 +0000
+Subject: [PATCH] Receive and transmit at up to 80 MHz in real time
 
-sync_short and sync_long applied their frequency correction as
-in[n] * exp(j*f*n), one sin/cos per sample. sync_short also copies a
-fixed 540*80 samples after every detection, so at moderate frame density
-most of the stream goes through that path. frame_equalizer did 64
-exp() per OFDM symbol for the sampling-offset correction, 64 identical
-exp(-beta), and interned "wifi_start" with pmt::string_to_symbol (global
-lock) on every symbol.
+Performance work on the RX and TX chains so that one flowgraph keeps up
+with 802.11a/g frames at sample rates far above 20 MHz (tested up to
+80 MHz, 64-QAM 3/4, 1500-byte frames). Decoded output is unchanged.
 
-Advance a phasor by one complex multiply per sample, re-anchored to the
-exact exp() every 512 samples so float error cannot accumulate; hoist
-the constant exp(-beta) and the interned symbol.
+RX
+- sync_short_fused: new block with the Schmidl-Cox front-end (delay,
+  conjugate multiply, moving averages, normalisation) folded into
+  sync_short, computing the per-sample terms only as far as needed.
+  Optional power gate: a plateau only counts if the 64-sample power is
+  at least power_gate times the recent floor (the lowest window power
+  over the last ~65k samples), so steady tones such as a transmitter's
+  LO leakage between frames do not trigger it. 0 = off (default).
+- sync_long: frequency-correction phasor advanced by a multiply per
+  sample instead of exp(); per-frame overheads removed. With a single
+  input it keeps its own 320-sample delay line, so the delay block in
+  front of it can go; the two-input wiring still works.
+- frame_equalizer: per-call tag lookup, inline hard decisions
+  (equalizer/decide.h), plain complex products, phasor recurrence.
+- decode_mac: frames decode in parallel on IEEE80211_DECODE_THREADS
+  worker threads (default 4; 1 = in the block's thread, as before),
+  published in frame order.
+- viterbi_decoder (x86): AVX2 butterfly, vectorised best-state search,
+  no modulo in the inner loops.
 
-Offline throughput of the RX chain on a Ryzen 7 5700G, 802.11a BPSK 1/2
-frames at 30% duty: 30.9 -> 75.9 MS/s; at 70% duty: 29.1 -> 67.1 MS/s.
-Decoded frame counts are identical to the original, including at 6 dB
-SNR with a 100 kHz carrier offset.
+TX
+- mapper path (utils.cc): scrambler from one 127-bit period, parity
+  builtins for the convolutional encoder, puncturing without a switch
+  per bit, interleaver permutation composed once, symbol packing with a
+  constant bit count.
 
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
----
- lib/frame_equalizer_impl.cc | 23 ++++++++++++++++-------
- lib/sync_long.cc            | 15 +++++++++++++--
- lib/sync_short.cc           | 13 ++++++++++++-
- 3 files changed, 41 insertions(+), 10 deletions(-)
-
-diff --git a/lib/frame_equalizer_impl.cc b/lib/frame_equalizer_impl.cc
-index 253489a..3a3bb26 100644
---- a/lib/frame_equalizer_impl.cc
-+++ b/lib/frame_equalizer_impl.cc
-@@ -132,9 +132,12 @@ int frame_equalizer_impl::general_work(int noutput_items,
-     dout << "FRAME EQUALIZER: input " << ninput_items[0] << "  output " << noutput_items
-          << std::endl;
- 
-+    // Interned once: string_to_symbol takes a global lock on every call.
-+    static const pmt::pmt_t WIFI_START = pmt::string_to_symbol("wifi_start");
-+
-     while ((i < ninput_items[0]) && (o < noutput_items)) {
- 
--        get_tags_in_window(tags, 0, i, i + 1, pmt::string_to_symbol("wifi_start"));
-+        get_tags_in_window(tags, 0, i, i + 1, WIFI_START);
- 
-         // new frame
-         if (tags.size()) {
-@@ -158,11 +161,16 @@ int frame_equalizer_impl::general_work(int noutput_items,
- 
-         std::memcpy(current_symbol, in + i * 64, 64 * sizeof(gr_complex));
- 
--        // compensate sampling offset
--        for (int i = 0; i < 64; i++) {
--            current_symbol[i] *= exp(gr_complex(0,
--                                                2 * M_PI * d_current_symbol * 80 *
--                                                    (d_epsilon0 + d_er) * (i - 32) / 64));
-+        // compensate sampling offset; the phase is linear in the subcarrier
-+        // index, so advance a phasor instead of a sin/cos per subcarrier
-+        {
-+            const float a = 2 * M_PI * d_current_symbol * 80 * (d_epsilon0 + d_er) / 64;
-+            const gr_complex step = exp(gr_complex(0, a));
-+            gr_complex rot = exp(gr_complex(0, -32 * a));
-+            for (int i = 0; i < 64; i++) {
-+                current_symbol[i] *= rot;
-+                rot *= step;
-+            }
-         }
- 
-         gr_complex p = equalizer::base::POLARITY[(d_current_symbol - 2) % 127];
-@@ -197,8 +205,9 @@ int frame_equalizer_impl::general_work(int noutput_items,
-         }
- 
-         // compensate residual frequency offset
-+        const gr_complex beta_rot = exp(gr_complex(0, -beta));
-         for (int i = 0; i < 64; i++) {
--            current_symbol[i] *= exp(gr_complex(0, -beta));
-+            current_symbol[i] *= beta_rot;
-         }
- 
-         // update estimate of residual frequency offset
-diff --git a/lib/sync_long.cc b/lib/sync_long.cc
-index 544fcfd..c751598 100644
---- a/lib/sync_long.cc
-+++ b/lib/sync_long.cc
-@@ -123,7 +123,12 @@ public:
- 
-             break;
- 
--        case COPY:
-+        case COPY: {
-+            // Same phasor recurrence as sync_short: one multiply per sample
-+            // instead of a sin/cos, re-anchored every 512 samples.
-+            gr_complex rot = exp(gr_complex(0, d_offset * d_freq_offset));
-+            const gr_complex step = exp(gr_complex(0, d_freq_offset));
-+
-             while (i < ninput && o < noutput) {
- 
-                 int rel = d_offset - d_frame_start;
-@@ -137,15 +142,21 @@ public:
-                 }
- 
-                 if (rel >= 0 && (rel < 128 || ((rel - 128) % 80) > 15)) {
--                    out[o] = in_delayed[i] * exp(gr_complex(0, d_offset * d_freq_offset));
-+                    out[o] = in_delayed[i] * rot;
-                     o++;
-                 }
- 
-                 i++;
-                 d_offset++;
-+                if ((d_offset & 511) == 0) {
-+                    rot = exp(gr_complex(0, d_offset * d_freq_offset));
-+                } else {
-+                    rot *= step;
-+                }
-             }
- 
-             break;
-+        }
- 
-         case RESET: {
-             while (o < noutput) {
-diff --git a/lib/sync_short.cc b/lib/sync_short.cc
-index af0988b..927597a 100644
---- a/lib/sync_short.cc
-+++ b/lib/sync_short.cc
-@@ -95,6 +95,12 @@ public:
- 
-         case COPY: {
- 
-+            // Frequency correction phasor, advanced by one multiply per sample
-+            // instead of a sin/cos per sample; re-anchored to the exact value
-+            // every 512 samples so float error cannot accumulate.
-+            gr_complex rot = exp(gr_complex(0, -d_freq_offset * d_copied));
-+            const gr_complex step = exp(gr_complex(0, -d_freq_offset));
-+
-             int o = 0;
-             while (o < ninput && o < noutput && d_copied < MAX_SAMPLES) {
-                 if (in_cor[o] > d_threshold) {
-@@ -116,9 +122,14 @@ public:
-                     d_plateau = 0;
-                 }
- 
--                out[o] = in[o] * exp(gr_complex(0, -d_freq_offset * d_copied));
-+                out[o] = in[o] * rot;
-                 o++;
-                 d_copied++;
-+                if ((d_copied & 511) == 0) {
-+                    rot = exp(gr_complex(0, -d_freq_offset * d_copied));
-+                } else {
-+                    rot *= step;
-+                }
-             }
- 
-             if (d_copied == MAX_SAMPLES) {
--- 
-2.43.0
-
-
-From 90ed62b9dabc96d90c9d01c80bb0bcfef8ff6e36 Mon Sep 17 00:00:00 2001
-From: Gabriel Lando <gabriellando@hotmail.com>
-Date: Thu, 5 Nov 2026 21:51:53 +0000
-Subject: [PATCH 2/9] Add sync_short_fused: Schmidl-Cox front-end folded into
- sync_short
-
-The examples wire sync_short behind a six-block Schmidl-Cox front-end
-(delay, conjugate multiply, two moving averages, complex_to_mag, divide).
-On quiet channels that chain costs more than the rest of the receiver,
-mostly in scheduler handoffs between small blocks. sync_short_fused
-computes the same autocorrelation and power inside one block with
-sync_short's state machine. It takes the raw samples and produces the
-same output and tags as the chain plus sync_short, so it is a drop-in
-replacement; the original blocks are unchanged.
-
-Offline throughput of the RX chain on a Ryzen 7 5700G, 802.11a BPSK 1/2
-frames at 20 dB SNR (with the phasor patch):
-
-  duty   original   phasor   phasor + sync_short_fused
-   5 %   70.2       89.7     193.8 MS/s
-  30 %   30.5       76.4     108.0 MS/s
-
-Decoded frame counts are identical in all three.
+Other
+- mac: no longer prints every received frame's length to stdout.
 ---
  grc/CMakeLists.txt                            |   1 +
- grc/ieee802_11_sync_short_fused.block.yml     |  44 +++
+ grc/ieee802_11_sync_short_fused.block.yml     |  49 +++
  include/ieee802_11/CMakeLists.txt             |   1 +
- include/ieee802_11/sync_short_fused.h         |  48 ++++
+ include/ieee802_11/sync_short_fused.h         |  58 +++
  lib/CMakeLists.txt                            |   1 +
- lib/sync_short_fused.cc                       | 268 ++++++++++++++++++
+ lib/constellations_impl.cc                    |  30 +-
+ lib/constellations_impl.h                     |  44 +++
+ lib/decode_mac.cc                             | 239 ++++++++++---
+ lib/equalizer/base.h                          |  11 +-
+ lib/equalizer/comb.cc                         |   2 +-
+ lib/equalizer/comb.h                          |   2 +-
+ lib/equalizer/decide.h                        | 101 ++++++
+ lib/equalizer/lms.cc                          |   2 +-
+ lib/equalizer/lms.h                           |   2 +-
+ lib/equalizer/ls.cc                           |   9 +-
+ lib/equalizer/ls.h                            |   5 +-
+ lib/equalizer/sta.cc                          |   2 +-
+ lib/equalizer/sta.h                           |   2 +-
+ lib/frame_equalizer_impl.cc                   |  61 +++-
+ lib/frame_equalizer_impl.h                    |   2 +
+ lib/mac.cc                                    |   1 -
+ lib/sync_long.cc                              | 109 ++++--
+ lib/sync_short_fused.cc                       | 336 ++++++++++++++++++
+ lib/utils.cc                                  | 162 ++++++---
+ lib/viterbi_decoder/base.cc                   |  29 +-
+ lib/viterbi_decoder/viterbi_decoder_x86.cc    | 141 +++++++-
+ lib/viterbi_decoder/viterbi_decoder_x86.h     |   6 +
  python/bindings/CMakeLists.txt                |   1 +
- .../sync_short_fused_pydoc_template.h         |  27 ++
+ .../sync_short_fused_pydoc_template.h         |  25 ++
  python/bindings/python_bindings.cc            |   2 +
- python/bindings/sync_short_fused_python.cc    |  63 ++++
- 10 files changed, 456 insertions(+)
+ python/bindings/sync_short_fused_python.cc    |  56 +++
+ 31 files changed, 1285 insertions(+), 207 deletions(-)
  create mode 100644 grc/ieee802_11_sync_short_fused.block.yml
  create mode 100644 include/ieee802_11/sync_short_fused.h
+ create mode 100644 lib/equalizer/decide.h
  create mode 100644 lib/sync_short_fused.cc
  create mode 100644 python/bindings/docstrings/sync_short_fused_pydoc_template.h
  create mode 100644 python/bindings/sync_short_fused_python.cc
@@ -211,10 +88,10 @@ index 3e2b553..6232417 100644
  )
 diff --git a/grc/ieee802_11_sync_short_fused.block.yml b/grc/ieee802_11_sync_short_fused.block.yml
 new file mode 100644
-index 0000000..e1b5d67
+index 0000000..114220b
 --- /dev/null
 +++ b/grc/ieee802_11_sync_short_fused.block.yml
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,49 @@
 +id: ieee802_11_sync_short_fused
 +label: WiFi Sync Short (fused front-end)
 +category: '[IEEE802.11]'
@@ -240,6 +117,10 @@ index 0000000..e1b5d67
 +    label: Min Plateau
 +    dtype: int
 +    default: '2'
++-   id: power_gate
++    label: Power Gate
++    dtype: real
++    default: '0'
 +
 +inputs:
 +-   domain: stream
@@ -253,10 +134,11 @@ index 0000000..e1b5d67
 +asserts:
 +- ${ threshold > 0 }
 +- ${ min_plateau > 0 }
++- ${ power_gate >= 0 }
 +
 +templates:
 +    imports: import ieee802_11
-+    make: ieee802_11.sync_short_fused(${threshold}, ${min_plateau}, ${log}, ${debug})
++    make: ieee802_11.sync_short_fused(${threshold}, ${min_plateau}, ${log}, ${debug}, ${power_gate})
 +
 +file_format: 1
 diff --git a/include/ieee802_11/CMakeLists.txt b/include/ieee802_11/CMakeLists.txt
@@ -272,10 +154,10 @@ index b893474..e7fc589 100644
  )
 diff --git a/include/ieee802_11/sync_short_fused.h b/include/ieee802_11/sync_short_fused.h
 new file mode 100644
-index 0000000..e655ab2
+index 0000000..ab1a02c
 --- /dev/null
 +++ b/include/ieee802_11/sync_short_fused.h
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,58 @@
 +/*
 + * Copyright (C) 2013, 2016 Bastian Bloessl <bloessl@ccs-labs.org>
 + *
@@ -309,6 +191,15 @@ index 0000000..e655ab2
 + * replacing the delay / conjugate / multiply / moving_average / complex_to_mag
 + * / complex_to_mag_squared / divide chain that feeds sync_short. Output and
 + * tags are the same as sync_short's.
++ *
++ * power_gate > 0 also requires the 64-sample power to be at least that many
++ * times the recent floor (the lowest window power over the last ~65k
++ * samples) for a detection. The normalized autocorrelation alone cannot
++ * tell a preamble from a steady tone: between frames, a transmitter's LO
++ * leakage that the receiver's DC correction does not remove (two radios on
++ * one end of the link) makes it fire continuously and cut the frames. 0 (the
++ * default) keeps sync_short's behaviour; 4 (6 dB) passes frames down to
++ * about 0 dB SNR.
 + */
 +class IEEE802_11_API sync_short_fused : virtual public block
 +{
@@ -317,7 +208,8 @@ index 0000000..e655ab2
 +    static sptr make(double threshold,
 +                     unsigned int min_plateau,
 +                     bool log = false,
-+                     bool debug = false);
++                     bool debug = false,
++                     double power_gate = 0.0);
 +};
 +
 +} // namespace ieee802_11
@@ -336,442 +228,149 @@ index 7edc7bc..f8b3871 100644
      utils.cc
      viterbi_decoder/base.cc
      append_crc32_impl.cc
-diff --git a/lib/sync_short_fused.cc b/lib/sync_short_fused.cc
-new file mode 100644
-index 0000000..9f15b54
---- /dev/null
-+++ b/lib/sync_short_fused.cc
-@@ -0,0 +1,268 @@
-+/*
-+ * Copyright (C) 2013, 2016 Bastian Bloessl <bloessl@ccs-labs.org>
-+ *
-+ * This program is free software: you can redistribute it and/or modify
-+ * it under the terms of the GNU General Public License as published by
-+ * the Free Software Foundation, either version 3 of the License, or
-+ * (at your option) any later version.
-+ *
-+ * This program is distributed in the hope that it will be useful,
-+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
-+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-+ * GNU General Public License for more details.
-+ *
-+ * You should have received a copy of the GNU General Public License
-+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
-+ */
-+#include "utils.h"
-+#include <gnuradio/io_signature.h>
-+#include <ieee802_11/sync_short_fused.h>
-+#include <volk/volk.h>
-+
-+#include <algorithm>
-+#include <iostream>
-+#include <vector>
-+
-+using namespace gr::ieee802_11;
-+
-+static const int MIN_GAP = 480;
-+static const int MAX_SAMPLES = 540 * 80;
-+
-+// Schmidl-Cox front-end geometry, as wired in front of sync_short in the
-+// examples: short training symbol period, autocorrelation window and power
-+// window (autocorrelation window + lag).
-+static const int LAG = 16;
-+static const int COR_WIN = 48;
-+static const int PWR_WIN = COR_WIN + LAG;
-+static const int HIST = PWR_WIN - 1; // past samples needed for sample n
-+
-+class sync_short_fused_impl : public sync_short_fused
-+{
-+
-+public:
-+    sync_short_fused_impl(double threshold,
-+                          unsigned int min_plateau,
-+                          bool log,
-+                          bool debug)
-+        : block("sync_short_fused",
-+                gr::io_signature::make(1, 1, sizeof(gr_complex)),
-+                gr::io_signature::make(1, 1, sizeof(gr_complex))),
-+          d_log(log),
-+          d_debug(debug),
-+          d_state(SEARCH),
-+          d_plateau(0),
-+          d_freq_offset(0),
-+          d_copied(0),
-+          MIN_PLATEAU(min_plateau),
-+          d_threshold(threshold),
-+          d_threshold2(threshold * threshold),
-+          d_buf(HIST, gr_complex(0, 0))
-+    {
-+
-+        set_tag_propagation_policy(block::TPP_DONT);
-+    }
-+
-+    int general_work(int noutput_items,
-+                     gr_vector_int& ninput_items,
-+                     gr_vector_const_void_star& input_items,
-+                     gr_vector_void_star& output_items)
-+    {
-+
-+        const gr_complex* in = (const gr_complex*)input_items[0];
-+        gr_complex* out = (gr_complex*)output_items[0];
-+
-+        int noutput = noutput_items;
-+        int ninput = ninput_items[0];
-+        if (ninput <= 0) {
-+            return 0;
-+        }
-+
-+        // Contiguous view with the HIST samples preceding this call in front,
-+        // so x[n - k] is valid for every k <= HIST. The stream starts from
-+        // zeros, as the delay and moving-average blocks it replaces did.
-+        d_buf.resize(HIST);
-+        d_buf.insert(d_buf.end(), in, in + ninput);
-+        x = d_buf.data() + HIST;
-+
-+        // Per-sample terms for the whole call in two SIMD passes, so the
-+        // sliding windows below are just an add and a subtract per sample.
-+        // P[m] = x[m] conj(x[m - LAG]) for m >= -(COR_WIN - 1);
-+        // W[m] = |x[m]|^2 for m >= -HIST.
-+        d_prod.resize(COR_WIN - 1 + ninput);
-+        d_pow.resize(HIST + ninput);
-+        volk_32fc_x2_multiply_conjugate_32fc(d_prod.data(),
-+                                             x - (COR_WIN - 1),
-+                                             x - (COR_WIN - 1) - LAG,
-+                                             d_prod.size());
-+        volk_32fc_magnitude_squared_32f(d_pow.data(), x - HIST, d_pow.size());
-+        P = d_prod.data() + (COR_WIN - 1);
-+        W = d_pow.data() + HIST;
-+        init_sums();
-+
-+        int consumed = 0;
-+        int produced = 0;
-+
-+        switch (d_state) {
-+
-+        case SEARCH: {
-+            int i;
-+
-+            for (i = 0; i < ninput; i++) {
-+                if (i) {
-+                    advance(i);
-+                }
-+                if (above_threshold()) {
-+                    if (d_plateau < MIN_PLATEAU) {
-+                        d_plateau++;
-+
-+                    } else {
-+                        d_state = COPY;
-+                        d_copied = 0;
-+                        d_freq_offset = arg(acc()) / 16;
-+                        d_plateau = 0;
-+                        insert_tag(nitems_written(0), d_freq_offset, nitems_read(0) + i);
-+                        dout << "SHORT Frame!" << std::endl;
-+                        break;
-+                    }
-+                } else {
-+                    d_plateau = 0;
-+                }
-+            }
-+
-+            consumed = i;
-+            break;
-+        }
-+
-+        case COPY: {
-+
-+            // Frequency correction phasor, advanced by one multiply per sample
-+            // instead of a sin/cos per sample; re-anchored to the exact value
-+            // every 512 samples so float error cannot accumulate.
-+            gr_complex rot = exp(gr_complex(0, -d_freq_offset * d_copied));
-+            const gr_complex step = exp(gr_complex(0, -d_freq_offset));
-+
-+            int o = 0;
-+            while (o < ninput && o < noutput && d_copied < MAX_SAMPLES) {
-+                if (o) {
-+                    advance(o);
-+                }
-+                if (above_threshold()) {
-+                    if (d_plateau < MIN_PLATEAU) {
-+                        d_plateau++;
-+
-+                        // there's another frame
-+                    } else if (d_copied > MIN_GAP) {
-+                        d_copied = 0;
-+                        d_plateau = 0;
-+                        d_freq_offset = arg(acc()) / 16;
-+                        insert_tag(
-+                            nitems_written(0) + o, d_freq_offset, nitems_read(0) + o);
-+                        dout << "SHORT Frame!" << std::endl;
-+                        break;
-+                    }
-+
-+                } else {
-+                    d_plateau = 0;
-+                }
-+
-+                out[o] = x[o - LAG] * rot;
-+                o++;
-+                d_copied++;
-+                if ((d_copied & 511) == 0) {
-+                    rot = exp(gr_complex(0, -d_freq_offset * d_copied));
-+                } else {
-+                    rot *= step;
-+                }
-+            }
-+
-+            if (d_copied == MAX_SAMPLES) {
-+                d_state = SEARCH;
-+            }
-+
-+            dout << "SHORT copied " << o << std::endl;
-+
-+            consumed = o;
-+            produced = o;
-+            break;
-+        }
-+
-+        default:
-+            throw std::runtime_error("sync short fused: unknown state");
-+        }
-+
-+        // Keep the HIST samples preceding the first unconsumed one.
-+        std::copy(d_buf.begin() + consumed,
-+                  d_buf.begin() + consumed + HIST,
-+                  d_buf.begin());
-+        d_buf.resize(HIST);
-+
-+        consume_each(consumed);
-+        return produced;
-+    }
-+
-+    void insert_tag(uint64_t item, double freq_offset, uint64_t input_item)
-+    {
-+        mylog("frame start at in: {} out: {}", item, input_item);
-+
-+        const pmt::pmt_t key = pmt::string_to_symbol("wifi_start");
-+        const pmt::pmt_t value = pmt::from_double(freq_offset);
-+        const pmt::pmt_t srcid = pmt::string_to_symbol(name());
-+        add_item_tag(0, item, key, value, srcid);
-+    }
-+
-+private:
-+    // Running sums for sample 0 of this call, built from the history. They are
-+    // rebuilt every call, so rounding cannot accumulate across calls.
-+    void init_sums()
-+    {
-+        d_acc = 0;
-+        d_pwr = 0;
-+        for (int k = 0; k < COR_WIN; k++) {
-+            d_acc += std::complex<double>(P[-k]);
-+        }
-+        for (int k = 0; k < PWR_WIN; k++) {
-+            d_pwr += W[-k];
-+        }
-+    }
-+
-+    // Slide both windows from sample n - 1 to sample n.
-+    void advance(int n)
-+    {
-+        d_acc += std::complex<double>(P[n] - P[n - COR_WIN]);
-+        d_pwr += W[n] - W[n - PWR_WIN];
-+    }
-+
-+    gr_complex acc() const { return gr_complex(d_acc.real(), d_acc.imag()); }
-+    // |acc| / pwr > threshold, without the sqrt and divide. Same decision:
-+    // when pwr is 0 the window is all zeros and both forms are false.
-+    bool above_threshold() const
-+    {
-+        return std::norm(d_acc) > d_threshold2 * d_pwr * d_pwr;
-+    }
-+
-+    enum { SEARCH, COPY } d_state;
-+    int d_copied;
-+    int d_plateau;
-+    float d_freq_offset;
-+    const double d_threshold;
-+    const double d_threshold2;
-+    const bool d_log;
-+    const bool d_debug;
-+    const unsigned int MIN_PLATEAU;
-+
-+    std::vector<gr_complex> d_buf;
-+    std::vector<gr_complex> d_prod;
-+    std::vector<float> d_pow;
-+    const gr_complex* x = nullptr;
-+    const gr_complex* P = nullptr;
-+    const float* W = nullptr;
-+    std::complex<double> d_acc;
-+    double d_pwr = 0;
-+};
-+
-+sync_short_fused::sptr
-+sync_short_fused::make(double threshold, unsigned int min_plateau, bool log, bool debug)
-+{
-+    return gnuradio::get_initial_sptr(
-+        new sync_short_fused_impl(threshold, min_plateau, log, debug));
-+}
-diff --git a/python/bindings/CMakeLists.txt b/python/bindings/CMakeLists.txt
-index 9d254e1..87ca5ba 100644
---- a/python/bindings/CMakeLists.txt
-+++ b/python/bindings/CMakeLists.txt
-@@ -41,6 +41,7 @@ list(APPEND ieee802_11_python_files
-     signal_field_python.cc
-     sync_long_python.cc
-     sync_short_python.cc
-+    sync_short_fused_python.cc
-     append_crc32_python.cc python_bindings.cc)
+diff --git a/lib/constellations_impl.cc b/lib/constellations_impl.cc
+index 0d8c889..b6c6127 100644
+--- a/lib/constellations_impl.cc
++++ b/lib/constellations_impl.cc
+@@ -39,7 +39,7 @@ constellation_bpsk_impl::~constellation_bpsk_impl() {}
  
- GR_PYBIND_MAKE_OOT(ieee802_11 
-diff --git a/python/bindings/docstrings/sync_short_fused_pydoc_template.h b/python/bindings/docstrings/sync_short_fused_pydoc_template.h
-new file mode 100644
-index 0000000..41c05d0
---- /dev/null
-+++ b/python/bindings/docstrings/sync_short_fused_pydoc_template.h
-@@ -0,0 +1,27 @@
-+/*
-+ * Copyright 2021 Free Software Foundation, Inc.
-+ *
-+ * This file is part of GNU Radio
-+ *
-+ * SPDX-License-Identifier: GPL-3.0-or-later
-+ *
-+ */
-+#include "pydoc_macros.h"
-+#define D(...) DOC(gr,ieee802_11, __VA_ARGS__ )
-+/*
-+  This file contains placeholders for docstrings for the Python bindings.
-+  Do not edit! These were automatically extracted during the binding process
-+  and will be overwritten during the build process
-+ */
-+
-+
-+ 
-+ static const char *__doc_gr_ieee802_11_sync_short_fused = R"doc()doc";
-+
-+
-+ static const char *__doc_gr_ieee802_11_sync_short_fused_sync_short_fused = R"doc()doc";
-+
-+
-+ static const char *__doc_gr_ieee802_11_sync_short_fused_make = R"doc()doc";
-+
-+  
-diff --git a/python/bindings/python_bindings.cc b/python/bindings/python_bindings.cc
-index 56729b7..c0e122d 100644
---- a/python/bindings/python_bindings.cc
-+++ b/python/bindings/python_bindings.cc
-@@ -33,6 +33,7 @@ void bind_parse_mac(py::module& m);
- void bind_signal_field(py::module& m);
- void bind_sync_long(py::module& m);
- void bind_sync_short(py::module& m);
-+void bind_sync_short_fused(py::module& m);
- void bind_append_crc32(py::module& m);
- // ) END BINDING_FUNCTION_PROTOTYPES
- 
-@@ -75,6 +76,7 @@ PYBIND11_MODULE(ieee802_11_python, m)
-     bind_signal_field(m);
-     bind_sync_long(m);
-     bind_sync_short(m);
-+    bind_sync_short_fused(m);
-     bind_append_crc32(m);
-     // ) END BINDING_FUNCTION_CALLS
+ unsigned int constellation_bpsk_impl::decision_maker(const gr_complex* sample)
+ {
+-    return (real(*sample) > 0);
++    return decide(*sample);
  }
-diff --git a/python/bindings/sync_short_fused_python.cc b/python/bindings/sync_short_fused_python.cc
-new file mode 100644
-index 0000000..3e3f005
---- /dev/null
-+++ b/python/bindings/sync_short_fused_python.cc
-@@ -0,0 +1,63 @@
-+/*
-+ * Copyright 2021 Free Software Foundation, Inc.
-+ *
-+ * This file is part of GNU Radio
-+ *
-+ * SPDX-License-Identifier: GPL-3.0-or-later
-+ *
-+ */
+ 
+ 
+@@ -71,7 +71,7 @@ constellation_qpsk_impl::~constellation_qpsk_impl() {}
+ 
+ unsigned int constellation_qpsk_impl::decision_maker(const gr_complex* sample)
+ {
+-    return 2 * (imag(*sample) > 0) + (real(*sample) > 0);
++    return decide(*sample);
+ }
+ 
+ 
+@@ -115,17 +115,7 @@ constellation_16qam_impl::~constellation_16qam_impl() {}
+ 
+ unsigned int constellation_16qam_impl::decision_maker(const gr_complex* sample)
+ {
+-    unsigned int ret = 0;
+-    const float level = sqrt(float(0.1));
+-    float re = sample->real();
+-    float im = sample->imag();
+-
+-    ret |= re > 0;
+-    ret |= (std::abs(re) < (2 * level)) << 1;
+-    ret |= (im > 0) << 2;
+-    ret |= (std::abs(im) < (2 * level)) << 3;
+-
+-    return ret;
++    return decide(*sample);
+ }
+ 
+ 
+@@ -217,17 +207,5 @@ constellation_64qam_impl::~constellation_64qam_impl() {}
+ 
+ unsigned int constellation_64qam_impl::decision_maker(const gr_complex* sample)
+ {
+-    unsigned int ret = 0;
+-    const float level = sqrt(float(1 / 42.0));
+-    float re = sample->real();
+-    float im = sample->imag();
+-
+-    ret |= re > 0;
+-    ret |= (std::abs(re) < (4 * level)) << 1;
+-    ret |= (std::abs(re) < (6 * level) && std::abs(re) > (2 * level)) << 2;
+-    ret |= (im > 0) << 3;
+-    ret |= (std::abs(im) < (4 * level)) << 4;
+-    ret |= (std::abs(im) < (6 * level) && std::abs(im) > (2 * level)) << 5;
+-
+-    return ret;
++    return decide(*sample);
+ }
+diff --git a/lib/constellations_impl.h b/lib/constellations_impl.h
+index 73dee54..97a6631 100644
+--- a/lib/constellations_impl.h
++++ b/lib/constellations_impl.h
+@@ -18,6 +18,7 @@
+ #define INCLUDED_IEEE802_11_CONSTELLATIONS_IMPL_H
+ 
+ #include <ieee802_11/constellations.h>
++#include <cmath>
+ 
+ namespace gr {
+ namespace ieee802_11 {
+@@ -29,6 +30,9 @@ public:
+     ~constellation_bpsk_impl();
+ 
+     unsigned int decision_maker(const gr_complex* sample);
 +
-+/***********************************************************************************/
-+/* This file is automatically generated using bindtool and can be manually edited  */
-+/* The following lines can be configured to regenerate this file during cmake      */
-+/* If manual edits are made, the following tags should be modified accordingly.    */
-+/* BINDTOOL_GEN_AUTOMATIC(0)                                                       */
-+/* BINDTOOL_USE_PYGCCXML(0)                                                        */
-+/* BINDTOOL_HEADER_FILE(sync_short_fused.h)                                        */
-+/* BINDTOOL_HEADER_FILE_HASH(905af1bd99ce6aee97285e63de6d0dd8)                     */
-+/***********************************************************************************/
++    //! The decision for one sample (decision_maker without the virtual call).
++    static unsigned int decide(const gr_complex& sample) { return (real(sample) > 0); }
+ };
+ 
+ 
+@@ -39,6 +43,12 @@ public:
+     ~constellation_qpsk_impl();
+ 
+     unsigned int decision_maker(const gr_complex* sample);
 +
-+#include <pybind11/complex.h>
-+#include <pybind11/pybind11.h>
-+#include <pybind11/stl.h>
++    //! The decision for one sample (decision_maker without the virtual call).
++    static unsigned int decide(const gr_complex& sample)
++    {
++        return 2 * (imag(sample) > 0) + (real(sample) > 0);
++    }
+ };
+ 
+ 
+@@ -49,6 +59,22 @@ public:
+     ~constellation_16qam_impl();
+ 
+     unsigned int decision_maker(const gr_complex* sample);
 +
-+namespace py = pybind11;
++    //! The decision for one sample (decision_maker without the virtual call).
++    static unsigned int decide(const gr_complex& sample)
++    {
++        unsigned int ret = 0;
++        const float level = sqrt(float(0.1));
++        float re = sample.real();
++        float im = sample.imag();
 +
-+#include <ieee802_11/sync_short_fused.h>
-+// pydoc.h is automatically generated in the build directory
-+#include <sync_short_fused_pydoc.h>
++        ret |= re > 0;
++        ret |= (std::abs(re) < (2 * level)) << 1;
++        ret |= (im > 0) << 2;
++        ret |= (std::abs(im) < (2 * level)) << 3;
 +
-+void bind_sync_short_fused(py::module& m)
-+{
++        return ret;
++    }
+ };
+ 
+ 
+@@ -59,6 +85,24 @@ public:
+     ~constellation_64qam_impl();
+ 
+     unsigned int decision_maker(const gr_complex* sample);
 +
-+    using sync_short_fused    = ::gr::ieee802_11::sync_short_fused;
++    //! The decision for one sample (decision_maker without the virtual call).
++    static unsigned int decide(const gr_complex& sample)
++    {
++        unsigned int ret = 0;
++        const float level = sqrt(float(1 / 42.0));
++        float re = sample.real();
++        float im = sample.imag();
 +
++        ret |= re > 0;
++        ret |= (std::abs(re) < (4 * level)) << 1;
++        ret |= (std::abs(re) < (6 * level) && std::abs(re) > (2 * level)) << 2;
++        ret |= (im > 0) << 3;
++        ret |= (std::abs(im) < (4 * level)) << 4;
++        ret |= (std::abs(im) < (6 * level) && std::abs(im) > (2 * level)) << 5;
 +
-+    py::class_<sync_short_fused, gr::block, gr::basic_block,
-+        std::shared_ptr<sync_short_fused>>(m, "sync_short_fused", D(sync_short_fused))
-+
-+        .def(py::init(&sync_short_fused::make),
-+           py::arg("threshold"),
-+           py::arg("min_plateau"),
-+           py::arg("log") = false,
-+           py::arg("debug") = false,
-+           D(sync_short_fused,make)
-+        )
-+        
-+
-+
-+
-+        ;
-+
-+
-+
-+
-+}
-+
-+
-+
-+
-+
-+
-+
-+
--- 
-2.43.0
-
-
-From fcc3fba8e82b2d640e0052527c162753f94ef905 Mon Sep 17 00:00:00 2001
-From: Gabriel Lando <gabriellando@hotmail.com>
-Date: Fri, 6 Nov 2026 15:30:24 +0000
-Subject: [PATCH 3/9] decode_mac: decode frames in parallel
-
-decode_mac decodes every frame (bit unpacking, deinterleaving, Viterbi,
-descrambling, CRC) in its own thread, and on a busy channel that is the
-receiver's limit: 64-QAM 3/4 frames of 1500 bytes back to back, from a
-real capture, decode at 21.6 MS/s on a Ryzen 7 5700G, barely real time
-at 20 MHz and ~41 Mb/s of payload whatever the bandwidth.
-
-Frames are independent, so each complete frame now goes to a pool of
-decoding threads, each with its own buffers and Viterbi decoder. PDUs are
-published in frame order, and the block waits when more than four frames
-per thread are in flight, so a receiver that cannot keep up still stalls
-upstream instead of queueing. IEEE80211_DECODE_THREADS sets the pool size
-(default 4); 1 decodes in the block's own thread, as before.
-
-Same capture: 1 thread 21.6 MS/s, 2 threads 42.8, 4 threads 50.6 (where
-frame_equalizer becomes the limit), with the same frames decoded.
----
- lib/decode_mac.cc | 239 +++++++++++++++++++++++++++++++++++++---------
- 1 file changed, 195 insertions(+), 44 deletions(-)
-
++        return ret;
++    }
+ };
+ 
+ 
 diff --git a/lib/decode_mac.cc b/lib/decode_mac.cc
 index a9da87f..539e581 100644
 --- a/lib/decode_mac.cc
@@ -1134,56 +733,27 @@ index a9da87f..539e581 100644
  };
  
  decode_mac::sptr decode_mac::make(bool log, bool debug)
--- 
-2.43.0
-
-
-From a714a86ef169af30d89e1f7fd450d9f4ceb16208 Mon Sep 17 00:00:00 2001
-From: Gabriel Lando <gabriellando@hotmail.com>
-Date: Fri, 6 Nov 2026 15:49:27 +0000
-Subject: [PATCH 4/9] frame_equalizer, sync_long: per-symbol and per-frame
- overheads
-
-With decode_mac parallel, frame_equalizer and then sync_long limited a
-receiver on a channel full of 64-QAM frames:
-
-- frame_equalizer built and posted a PDU (a dict and a 48-sample vector)
-  for every OFDM symbol on its "symbols" port, also when nothing is
-  connected to it; that now happens only when something is subscribed at
-  start.
-- The equalizers take the constellation by const reference instead of
-  copying a shared_ptr (two atomic operations) per symbol.
-- The LS equalizer multiplies by 1/H, computed once per frame, instead of
-  a complex division per subcarrier.
-- sync_long sorted all 320 correlations of each frame by magnitude (two
-  hypot per comparison, in a std::list with an allocation per sample) to
-  use the four largest; it now selects those four on |x|^2 from a vector,
-  in the same order. Its copy loop tracks the position inside the symbol
-  with a counter instead of a modulo per sample.
-
-Capture of saturated 64-QAM 3/4 (1500 B) frames, 4 decoding threads:
-50.6 -> 64.7 MS/s (frame_equalizer) -> 75-77 MS/s (sync_long), with the
-same frames decoded (identical count with one decoding thread).
----
- lib/equalizer/base.h        |  2 +-
- lib/equalizer/comb.cc       |  2 +-
- lib/equalizer/comb.h        |  2 +-
- lib/equalizer/lms.cc        |  2 +-
- lib/equalizer/lms.h         |  2 +-
- lib/equalizer/ls.cc         |  7 ++++--
- lib/equalizer/ls.h          |  3 ++-
- lib/equalizer/sta.cc        |  2 +-
- lib/equalizer/sta.h         |  2 +-
- lib/frame_equalizer_impl.cc | 17 ++++++++++----
- lib/frame_equalizer_impl.h  |  2 ++
- lib/sync_long.cc            | 46 +++++++++++++++++++++++++------------
- 12 files changed, 60 insertions(+), 29 deletions(-)
-
 diff --git a/lib/equalizer/base.h b/lib/equalizer/base.h
-index aa2b02e..18edb82 100644
+index aa2b02e..825d8af 100644
 --- a/lib/equalizer/base.h
 +++ b/lib/equalizer/base.h
-@@ -33,7 +33,7 @@ public:
+@@ -25,6 +25,15 @@ namespace gr {
+ namespace ieee802_11 {
+ namespace equalizer {
+ 
++//! a * b without the NaN/Inf recovery std::complex adds (a branch and a
++//! library call per product, which also keeps loops from vectorizing).
++//! The same result for finite values.
++inline gr_complex cmul(const gr_complex& a, const gr_complex& b)
++{
++    return gr_complex(a.real() * b.real() - a.imag() * b.imag(),
++                      a.real() * b.imag() + a.imag() * b.real());
++}
++
+ class base
+ {
+ public:
+@@ -33,7 +42,7 @@ public:
                            int n,
                            gr_complex* symbols,
                            uint8_t* bits,
@@ -1218,864 +788,6 @@ index c743b93..c5cf5f7 100644
      double get_snr();
  
  private:
-diff --git a/lib/equalizer/lms.cc b/lib/equalizer/lms.cc
-index bb03c02..c788224 100644
---- a/lib/equalizer/lms.cc
-+++ b/lib/equalizer/lms.cc
-@@ -25,7 +25,7 @@ void lms::equalize(gr_complex* in,
-                    int n,
-                    gr_complex* symbols,
-                    uint8_t* bits,
--                   std::shared_ptr<gr::digital::constellation> mod)
-+                   const std::shared_ptr<gr::digital::constellation>& mod)
- {
- 
-     if (n == 0) {
-diff --git a/lib/equalizer/lms.h b/lib/equalizer/lms.h
-index 1e8e815..d0d0842 100644
---- a/lib/equalizer/lms.h
-+++ b/lib/equalizer/lms.h
-@@ -32,7 +32,7 @@ public:
-                           int n,
-                           gr_complex* symbols,
-                           uint8_t* bits,
--                          std::shared_ptr<gr::digital::constellation> mod);
-+                          const std::shared_ptr<gr::digital::constellation>& mod);
- 
- private:
-     double get_snr();
-diff --git a/lib/equalizer/ls.cc b/lib/equalizer/ls.cc
-index 23bf396..573eaeb 100644
---- a/lib/equalizer/ls.cc
-+++ b/lib/equalizer/ls.cc
-@@ -25,7 +25,7 @@ void ls::equalize(gr_complex* in,
-                   int n,
-                   gr_complex* symbols,
-                   uint8_t* bits,
--                  std::shared_ptr<gr::digital::constellation> mod)
-+                  const std::shared_ptr<gr::digital::constellation>& mod)
- {
- 
-     if (n == 0) {
-@@ -45,6 +45,9 @@ void ls::equalize(gr_complex* in,
-         }
- 
-         d_snr = 10 * std::log10(signal / noise / 2);
-+        for (int i = 0; i < 64; i++) {
-+            d_Hinv[i] = gr_complex(1, 0) / d_H[i];
-+        }
- 
-     } else {
- 
-@@ -54,7 +57,7 @@ void ls::equalize(gr_complex* in,
-                 (i < 6) || (i > 58)) {
-                 continue;
-             } else {
--                symbols[c] = in[i] / d_H[i];
-+                symbols[c] = in[i] * d_Hinv[i];
-                 bits[c] = mod->decision_maker(&symbols[c]);
-                 c++;
-             }
-diff --git a/lib/equalizer/ls.h b/lib/equalizer/ls.h
-index f3972f6..6aa1daf 100644
---- a/lib/equalizer/ls.h
-+++ b/lib/equalizer/ls.h
-@@ -32,11 +32,12 @@ public:
-                           int n,
-                           gr_complex* symbols,
-                           uint8_t* bits,
--                          std::shared_ptr<gr::digital::constellation> mod);
-+                          const std::shared_ptr<gr::digital::constellation>& mod);
-     virtual double get_snr();
- 
- private:
-     double d_snr;
-+    gr_complex d_Hinv[64]; // 1 / d_H, once per frame instead of a division per carrier
- };
- 
- } // namespace equalizer
-diff --git a/lib/equalizer/sta.cc b/lib/equalizer/sta.cc
-index 0a9a30f..2755248 100644
---- a/lib/equalizer/sta.cc
-+++ b/lib/equalizer/sta.cc
-@@ -25,7 +25,7 @@ void sta::equalize(gr_complex* in,
-                    int n,
-                    gr_complex* symbols,
-                    uint8_t* bits,
--                   std::shared_ptr<gr::digital::constellation> mod)
-+                   const std::shared_ptr<gr::digital::constellation>& mod)
- {
- 
-     if (n == 0) {
-diff --git a/lib/equalizer/sta.h b/lib/equalizer/sta.h
-index 8e6cb1a..7462a2e 100644
---- a/lib/equalizer/sta.h
-+++ b/lib/equalizer/sta.h
-@@ -32,7 +32,7 @@ public:
-                           int n,
-                           gr_complex* symbols,
-                           uint8_t* bits,
--                          std::shared_ptr<gr::digital::constellation> mod);
-+                          const std::shared_ptr<gr::digital::constellation>& mod);
-     double get_snr();
- 
- private:
-diff --git a/lib/frame_equalizer_impl.cc b/lib/frame_equalizer_impl.cc
-index 3a3bb26..4ca4301 100644
---- a/lib/frame_equalizer_impl.cc
-+++ b/lib/frame_equalizer_impl.cc
-@@ -113,6 +113,14 @@ void frame_equalizer_impl::forecast(int noutput_items,
-     ninput_items_required[0] = noutput_items;
- }
- 
-+bool frame_equalizer_impl::start()
-+{
-+    // Building and posting a PDU per OFDM symbol costs more than equalizing
-+    // it; skip it when nothing listens on "symbols".
-+    d_publish_symbols = !pmt::is_null(message_subscribers(pmt::mp("symbols")));
-+    return block::start();
-+}
-+
- int frame_equalizer_impl::general_work(int noutput_items,
-                                        gr_vector_int& ninput_items,
-                                        gr_vector_const_void_star& input_items,
-@@ -258,10 +266,11 @@ int frame_equalizer_impl::general_work(int noutput_items,
- 
-         if (d_current_symbol > 2) {
-             o++;
--            pmt::pmt_t pdu = pmt::make_dict();
--            message_port_pub(
--                pmt::mp("symbols"),
--                pmt::cons(pmt::make_dict(), pmt::init_c32vector(48, symbols)));
-+            if (d_publish_symbols) {
-+                message_port_pub(
-+                    pmt::mp("symbols"),
-+                    pmt::cons(pmt::make_dict(), pmt::init_c32vector(48, symbols)));
-+            }
-         }
- 
-         i++;
-diff --git a/lib/frame_equalizer_impl.h b/lib/frame_equalizer_impl.h
-index b9fe931..e71d81c 100644
---- a/lib/frame_equalizer_impl.h
-+++ b/lib/frame_equalizer_impl.h
-@@ -37,6 +37,7 @@ public:
-     void set_bandwidth(double bw);
-     void set_frequency(double freq);
- 
-+    bool start() override;
-     void forecast(int noutput_items, gr_vector_int& ninput_items_required);
-     int general_work(int noutput_items,
-                      gr_vector_int& ninput_items,
-@@ -49,6 +50,7 @@ private:
-     void deinterleave(uint8_t* rx_bits);
- 
-     equalizer::base* d_equalizer;
-+    bool d_publish_symbols = true; // anything subscribed to "symbols"
-     gr::thread::mutex d_mutex;
-     std::vector<gr::tag_t> tags;
-     bool d_debug;
-diff --git a/lib/sync_long.cc b/lib/sync_long.cc
-index c751598..abfcacd 100644
---- a/lib/sync_long.cc
-+++ b/lib/sync_long.cc
-@@ -21,18 +21,14 @@
- #include <ieee802_11/sync_long.h>
- #include <volk/volk.h>
- 
--#include <list>
-+#include <algorithm>
- #include <tuple>
-+#include <vector>
- 
- using namespace gr::ieee802_11;
- using namespace std;
- 
- 
--bool compare_abs(const std::pair<gr_complex, int>& first,
--                 const std::pair<gr_complex, int>& second)
--{
--    return abs(get<0>(first)) > abs(get<0>(second));
--}
- 
- class sync_long_impl : public sync_long
- {
-@@ -128,11 +124,13 @@ public:
-             // instead of a sin/cos, re-anchored every 512 samples.
-             gr_complex rot = exp(gr_complex(0, d_offset * d_freq_offset));
-             const gr_complex step = exp(gr_complex(0, d_freq_offset));
-+            // Position inside the current 80-sample symbol after the long
-+            // preamble, kept as a counter instead of a modulo per sample.
-+            int rel = d_offset - d_frame_start;
-+            int pos = rel >= 128 ? (rel - 128) % 80 : -1;
- 
-             while (i < ninput && o < noutput) {
- 
--                int rel = d_offset - d_frame_start;
--
-                 if (!rel) {
-                     add_item_tag(0,
-                                  nitems_written(0),
-@@ -141,10 +139,14 @@ public:
-                                  pmt::string_to_symbol(name()));
-                 }
- 
--                if (rel >= 0 && (rel < 128 || ((rel - 128) % 80) > 15)) {
-+                if (rel >= 0 && (rel < 128 || pos > 15)) {
-                     out[o] = in_delayed[i] * rot;
-                     o++;
-                 }
-+                rel++;
-+                if (rel >= 128) {
-+                    pos = (pos == 79) ? 0 : pos + 1;
-+                }
- 
-                 i++;
-                 d_offset++;
-@@ -200,12 +202,24 @@ public:
-     void search_frame_start()
-     {
- 
--        // sort list (highest correlation first)
-+        // The four highest correlations, highest first: only those are
-+        // used. A partial selection on |x|^2, with the earlier offset first
-+        // among equals (the stable full sort of the original gives the same
-+        // order), instead of sorting all SYNC_LENGTH by |x|.
-         assert(d_cor.size() == SYNC_LENGTH);
--        d_cor.sort(compare_abs);
--
--        // copy list in vector for nicer access
--        vector<pair<gr_complex, int>> vec(d_cor.begin(), d_cor.end());
-+        d_mag.resize(d_cor.size());
-+        d_idx.resize(d_cor.size());
-+        for (size_t k = 0; k < d_cor.size(); k++) {
-+            d_mag[k] = std::norm(get<0>(d_cor[k]));
-+            d_idx[k] = k;
-+        }
-+        std::partial_sort(d_idx.begin(), d_idx.begin() + 4, d_idx.end(), [this](int a, int b) {
-+            return d_mag[a] > d_mag[b] || (d_mag[a] == d_mag[b] && a < b);
-+        });
-+        pair<gr_complex, int> vec[4];
-+        for (int k = 0; k < 4; k++) {
-+            vec[k] = d_cor[d_idx[k]];
-+        }
-         d_cor.clear();
- 
-         // in case we don't find anything use SYNC_LENGTH
-@@ -249,7 +263,9 @@ private:
-     double d_freq_offset_short;
- 
-     gr_complex* d_correlation;
--    list<pair<gr_complex, int>> d_cor;
-+    vector<pair<gr_complex, int>> d_cor;
-+    vector<float> d_mag;
-+    vector<int> d_idx;
-     std::vector<gr::tag_t> d_tags;
-     gr::filter::kernel::fir_filter_ccc d_fir;
- 
--- 
-2.43.0
-
-
-From b6ea941f5f57d2df3a280f8777252224a3f49a1a Mon Sep 17 00:00:00 2001
-From: Gabriel Lando <gabriellando@hotmail.com>
-Date: Tue, 17 Nov 2026 17:28:22 +0000
-Subject: [PATCH 5/9] sync_short_fused: compute the per-sample terms only as
- far as needed
-
-Each call computed the lag product and the power of its whole input with
-VOLK before scanning it, but a call returns at every frame start. With a
-radio source's large buffer (262144 samples) on a busy channel that redid
-the same samples many times over: on a capture of saturated 64-QAM 3/4
-frames at 20 MS/s the receiver ran at 11.6 MS/s, below real time.
-
-The terms are now computed block by block (2048 samples) just ahead of
-the scan, and the buffers keep their size between calls. Same capture:
-78 MS/s with that buffer and with GNU Radio's default one (which was
-78 MS/s before), with the same frames decoded.
----
- lib/sync_short_fused.cc | 63 ++++++++++++++++++++++++++++++-----------
- 1 file changed, 46 insertions(+), 17 deletions(-)
-
-diff --git a/lib/sync_short_fused.cc b/lib/sync_short_fused.cc
-index 9f15b54..8bba188 100644
---- a/lib/sync_short_fused.cc
-+++ b/lib/sync_short_fused.cc
-@@ -80,23 +80,28 @@ public:
-         // Contiguous view with the HIST samples preceding this call in front,
-         // so x[n - k] is valid for every k <= HIST. The stream starts from
-         // zeros, as the delay and moving-average blocks it replaces did.
--        d_buf.resize(HIST);
--        d_buf.insert(d_buf.end(), in, in + ninput);
-+        // The buffers only grow; d_buf[0, HIST) holds the history.
-+        if (d_buf.size() < static_cast<size_t>(HIST + ninput)) {
-+            d_buf.resize(HIST + ninput);
-+            d_prod.resize(COR_WIN - 1 + ninput);
-+            d_pow.resize(HIST + ninput);
-+        }
-+        in_ = in;
-         x = d_buf.data() + HIST;
--
--        // Per-sample terms for the whole call in two SIMD passes, so the
--        // sliding windows below are just an add and a subtract per sample.
--        // P[m] = x[m] conj(x[m - LAG]) for m >= -(COR_WIN - 1);
--        // W[m] = |x[m]|^2 for m >= -HIST.
--        d_prod.resize(COR_WIN - 1 + ninput);
--        d_pow.resize(HIST + ninput);
--        volk_32fc_x2_multiply_conjugate_32fc(d_prod.data(),
--                                             x - (COR_WIN - 1),
--                                             x - (COR_WIN - 1) - LAG,
--                                             d_prod.size());
--        volk_32fc_magnitude_squared_32f(d_pow.data(), x - HIST, d_pow.size());
-         P = d_prod.data() + (COR_WIN - 1);
-         W = d_pow.data() + HIST;
-+
-+        // Per-sample terms, P[m] = x[m] conj(x[m - LAG]) and W[m] = |x[m]|^2,
-+        // in SIMD passes, so the sliding windows below are just an add and a
-+        // subtract per sample. The terms that reach into the history first,
-+        // the rest block by block, only as far as the loops below get: a call
-+        // stops at every frame start, and computing the whole input each time
-+        // redid it many times over on a busy channel.
-+        volk_32fc_x2_multiply_conjugate_32fc(
-+            d_prod.data(), x - (COR_WIN - 1), x - (COR_WIN - 1) - LAG, COR_WIN - 1);
-+        volk_32fc_magnitude_squared_32f(d_pow.data(), x - HIST, HIST);
-+        d_filled = 0;
-+        ensure(1);
-         init_sums();
- 
-         int consumed = 0;
-@@ -108,6 +113,9 @@ public:
-             int i;
- 
-             for (i = 0; i < ninput; i++) {
-+                if (i == d_filled) {
-+                    ensure(std::min(ninput, i + BLOCK));
-+                }
-                 if (i) {
-                     advance(i);
-                 }
-@@ -143,6 +151,9 @@ public:
- 
-             int o = 0;
-             while (o < ninput && o < noutput && d_copied < MAX_SAMPLES) {
-+                if (o == d_filled) {
-+                    ensure(std::min(ninput, o + BLOCK));
-+                }
-                 if (o) {
-                     advance(o);
-                 }
-@@ -190,11 +201,11 @@ public:
-             throw std::runtime_error("sync short fused: unknown state");
-         }
- 
--        // Keep the HIST samples preceding the first unconsumed one.
-+        // Keep the HIST samples preceding the first unconsumed one (copied
-+        // in, as consumed <= d_filled).
-         std::copy(d_buf.begin() + consumed,
-                   d_buf.begin() + consumed + HIST,
-                   d_buf.begin());
--        d_buf.resize(HIST);
- 
-         consume_each(consumed);
-         return produced;
-@@ -211,6 +222,22 @@ public:
-     }
- 
- private:
-+    static constexpr int BLOCK = 2048;
-+
-+    // Copies in the input and computes P and W for samples [d_filled, end).
-+    void ensure(int end)
-+    {
-+        if (end <= d_filled) {
-+            return;
-+        }
-+        const int n = end - d_filled;
-+        std::copy(in_ + d_filled, in_ + end, x + d_filled);
-+        volk_32fc_x2_multiply_conjugate_32fc(
-+            d_prod.data() + (COR_WIN - 1) + d_filled, x + d_filled, x + d_filled - LAG, n);
-+        volk_32fc_magnitude_squared_32f(d_pow.data() + HIST + d_filled, x + d_filled, n);
-+        d_filled = end;
-+    }
-+
-     // Running sums for sample 0 of this call, built from the history. They are
-     // rebuilt every call, so rounding cannot accumulate across calls.
-     void init_sums()
-@@ -253,7 +280,9 @@ private:
-     std::vector<gr_complex> d_buf;
-     std::vector<gr_complex> d_prod;
-     std::vector<float> d_pow;
--    const gr_complex* x = nullptr;
-+    gr_complex* x = nullptr;
-+    const gr_complex* in_ = nullptr;
-+    int d_filled = 0;
-     const gr_complex* P = nullptr;
-     const float* W = nullptr;
-     std::complex<double> d_acc;
--- 
-2.43.0
-
-
-From 91137bf663f384a312a77ded0a030d1e44a10584 Mon Sep 17 00:00:00 2001
-From: Gabriel Lando <gabriellando@hotmail.com>
-Date: Tue, 17 Nov 2026 17:28:22 +0000
-Subject: [PATCH 6/9] mapper: faster bit-level steps of the TX chain
-
-The mapper is the TX chain's limit with many frames: each frame's bits go
-through scrambling, convolutional encoding, puncturing, interleaving and
-symbol packing one bit at a time.
-
-- convolutional encoding takes the parity of the register with
-  __builtin_parity instead of counting bits;
-- puncturing copies whole groups of the pattern (4 of 6 bits for rate
-  3/4, 3 of 4 for 2/3, memcpy for 1/2) instead of a switch and a modulo
-  per bit;
-- the scrambler sequence repeats every 127 bits, so one period is
-  generated and XORed in;
-- interleaving composes its two permutations once per call;
-- symbol packing has a constant bit count per modulation;
-- the PSDU is unpacked from an unsigned byte with a shift.
-
-The output is bit-identical to the original for all eight encodings
-(PDUs of 1 to 1500 bytes). TX chain alone (mac, mapper, OFDM, no radio),
-1500-byte 64-QAM 3/4 frames on a Ryzen 7 5700G: 10.7k frames/s before
-the patch series, 24.5k frames/s now.
----
- lib/utils.cc | 163 +++++++++++++++++++++++++++++++++++----------------
- 1 file changed, 112 insertions(+), 51 deletions(-)
-
-diff --git a/lib/utils.cc b/lib/utils.cc
-index ab6f11a..f05e5a6 100644
---- a/lib/utils.cc
-+++ b/lib/utils.cc
-@@ -17,8 +17,10 @@
- #include "utils.h"
- 
- #include <math.h>
-+#include <algorithm>
- #include <cassert>
- #include <cstring>
-+#include <type_traits>
- 
- using gr::ieee802_11::BPSK_1_2;
- using gr::ieee802_11::BPSK_3_4;
-@@ -135,16 +137,22 @@ void frame_param::print()
- 
- void scramble(const char* in, char* out, frame_param& frame, char initial_state)
- {
--
-+    // The scrambler (x^7 + x^4 + 1, maximal length) repeats every 127 bits
-+    // from any state, so generate one period and XOR it in block by block.
-+    char seq[127];
-     int state = initial_state;
--    int feedback;
--
--    for (int i = 0; i < frame.n_data_bits; i++) {
--
--        feedback = (!!(state & 64)) ^ (!!(state & 8));
--        out[i] = feedback ^ in[i];
-+    for (int i = 0; i < 127; i++) {
-+        const int feedback = ((state >> 6) ^ (state >> 3)) & 1;
-+        seq[i] = feedback;
-         state = ((state << 1) & 0x7e) | feedback;
-     }
-+
-+    for (int i = 0; i < frame.n_data_bits; i += 127) {
-+        const int n = std::min(127, frame.n_data_bits - i);
-+        for (int k = 0; k < n; k++) {
-+            out[i + k] = in[i + k] ^ seq[k];
-+        }
-+    }
- }
- 
- 
-@@ -171,50 +179,70 @@ void convolutional_encoding(const char* in, char* out, frame_param& frame)
- 
-     int state = 0;
- 
-+    // Each output bit is the parity of the register under a generator mask
-+    // (same as ones() % 2, without counting bit by bit).
-     for (int i = 0; i < frame.n_data_bits; i++) {
-         assert(in[i] == 0 || in[i] == 1);
-         state = ((state << 1) & 0x7e) | in[i];
--        out[i * 2] = ones(state & 0155) % 2;
--        out[i * 2 + 1] = ones(state & 0117) % 2;
-+        out[i * 2] = __builtin_parity(state & 0155);
-+        out[i * 2 + 1] = __builtin_parity(state & 0117);
-     }
- }
- 
- 
- void puncturing(const char* in, char* out, frame_param& frame, ofdm_param& ofdm)
- {
-+    // One loop per code rate, with a running position in the puncturing
-+    // pattern instead of a switch and a modulo per bit.
-+    const int n = frame.n_data_bits * 2;
-+    switch (ofdm.encoding) {
-+    case BPSK_1_2:
-+    case QPSK_1_2:
-+    case QAM16_1_2:
-+        memcpy(out, in, n);
-+        break;
- 
--    int mod;
--
--    for (int i = 0; i < frame.n_data_bits * 2; i++) {
--        switch (ofdm.encoding) {
--        case BPSK_1_2:
--        case QPSK_1_2:
--        case QAM16_1_2:
--            *out = in[i];
--            out++;
--            break;
--
--        case QAM64_2_3:
--            if (i % 4 != 3) {
--                *out = in[i];
--                out++;
-+    case QAM64_2_3: {
-+        // Keep 3 of every 4 bits.
-+        int i = 0;
-+        for (; i + 4 <= n; i += 4) {
-+            out[0] = in[i];
-+            out[1] = in[i + 1];
-+            out[2] = in[i + 2];
-+            out += 3;
-+        }
-+        for (; i < n; i++) {
-+            if ((i & 3) != 3) {
-+                *out++ = in[i];
-             }
--            break;
--
--        case BPSK_3_4:
--        case QPSK_3_4:
--        case QAM16_3_4:
--        case QAM64_3_4:
--            mod = i % 6;
--            if (!(mod == 3 || mod == 4)) {
--                *out = in[i];
--                out++;
-+        }
-+        break;
-+    }
-+
-+    case BPSK_3_4:
-+    case QPSK_3_4:
-+    case QAM16_3_4:
-+    case QAM64_3_4:
-+    {
-+        // Keep bits 0, 1, 2 and 5 of every 6.
-+        int i = 0;
-+        for (; i + 6 <= n; i += 6) {
-+            out[0] = in[i];
-+            out[1] = in[i + 1];
-+            out[2] = in[i + 2];
-+            out[3] = in[i + 5];
-+            out += 4;
-+        }
-+        for (int mod = 0; i < n; i++, mod++) {
-+            if (mod != 3 && mod != 4) {
-+                *out++ = in[i];
-             }
--            break;
--        default:
--            assert(false);
--            break;
-         }
-+        break;
-+    }
-+    default:
-+        assert(false);
-+        break;
-     }
- }
- 
-@@ -236,12 +264,22 @@ void interleave(
-         second[i] = 16 * i - (n_cbps - 1) * int(floor(16.0 * i / n_cbps));
-     }
- 
-+    // The two permutations composed once, not per bit.
-+    int perm[MAX_BITS_PER_SYM];
-+    for (int k = 0; k < n_cbps; k++) {
-+        perm[k] = second[first[k]];
-+    }
-+
-     for (int i = 0; i < frame.n_sym; i++) {
--        for (int k = 0; k < n_cbps; k++) {
--            if (reverse) {
--                out[i * n_cbps + second[first[k]]] = in[i * n_cbps + k];
--            } else {
--                out[i * n_cbps + k] = in[i * n_cbps + second[first[k]]];
-+        const char* sym_in = in + i * n_cbps;
-+        char* sym_out = out + i * n_cbps;
-+        if (reverse) {
-+            for (int k = 0; k < n_cbps; k++) {
-+                sym_out[perm[k]] = sym_in[k];
-+            }
-+        } else {
-+            for (int k = 0; k < n_cbps; k++) {
-+                sym_out[k] = sym_in[perm[k]];
-             }
-         }
-     }
-@@ -251,15 +289,37 @@ void interleave(
- void split_symbols(const char* in, char* out, frame_param& frame, ofdm_param& ofdm)
- {
- 
--    int symbols = frame.n_sym * 48;
-+    const int symbols = frame.n_sym * 48;
- 
--    for (int i = 0; i < symbols; i++) {
--        out[i] = 0;
--        for (int k = 0; k < ofdm.n_bpsc; k++) {
--            assert(*in == 1 || *in == 0);
--            out[i] |= (*in << k);
--            in++;
-+    // Bit k of each group of n_bpsc bits becomes bit k of the symbol; the
-+    // loop count is a constant in each case, so the compiler unrolls it.
-+    auto pack = [&](auto n_bpsc) {
-+        for (int i = 0; i < symbols; i++) {
-+            char v = 0;
-+            for (int k = 0; k < n_bpsc; k++) {
-+                assert(in[k] == 1 || in[k] == 0);
-+                v |= in[k] << k;
-+            }
-+            out[i] = v;
-+            in += n_bpsc;
-         }
-+    };
-+    switch (ofdm.n_bpsc) {
-+    case 1:
-+        pack(std::integral_constant<int, 1>());
-+        break;
-+    case 2:
-+        pack(std::integral_constant<int, 2>());
-+        break;
-+    case 4:
-+        pack(std::integral_constant<int, 4>());
-+        break;
-+    case 6:
-+        pack(std::integral_constant<int, 6>());
-+        break;
-+    default:
-+        pack(ofdm.n_bpsc);
-+        break;
-     }
- }
- 
-@@ -272,8 +332,9 @@ void generate_bits(const char* psdu, char* data_bits, frame_param& frame)
-     data_bits += 16;
- 
-     for (int i = 0; i < frame.psdu_size; i++) {
-+        const unsigned char c = psdu[i];
-         for (int b = 0; b < 8; b++) {
--            data_bits[i * 8 + b] = !!(psdu[i] & (1 << b));
-+            data_bits[i * 8 + b] = (c >> b) & 1;
-         }
-     }
- }
--- 
-2.43.0
-
-
-From 548bd910f8d4bb5ad3b9ca9cc9bf5d8c7a1da734 Mon Sep 17 00:00:00 2001
-From: Gabriel Lando <gabriellando@hotmail.com>
-Date: Tue, 17 Nov 2026 17:28:22 +0000
-Subject: [PATCH 7/9] frame_equalizer: per-call tag lookup, inline decisions,
- plain products
-
-With more decoding threads frame_equalizer became the receiver's limit
-again:
-
-- it looked up wifi_start tags once per OFDM symbol (a locked search of
-  the buffer's tags); they are now fetched once per call;
-- the LS equalizer made each subcarrier's hard decision with a virtual
-  call (through a thunk) to decision_maker(); the decision logic of the
-  four 802.11 constellations is now an inline static decide(), which
-  decision_maker() also uses, and the equalizer calls it in a loop,
-  looking the constellation's type up once per object;
-- complex products in the per-symbol loops are written out, without the
-  NaN recovery std::complex adds, which is the same result for finite
-  values.
-
-Capture of saturated 64-QAM 3/4 frames at 20 MS/s with 6 decoding
-threads (IEEE80211_DECODE_THREADS=6): 83.0 -> 93.4 MS/s, same frames
-decoded. With the default 4 threads decoding stays the limit (~78 MS/s).
----
- lib/constellations_impl.cc  |  30 ++---------
- lib/constellations_impl.h   |  44 ++++++++++++++++
- lib/equalizer/base.h        |   9 ++++
- lib/equalizer/decide.h      | 101 ++++++++++++++++++++++++++++++++++++
- lib/equalizer/ls.cc         |   4 +-
- lib/equalizer/ls.h          |   2 +
- lib/frame_equalizer_impl.cc |  29 ++++++++---
- 7 files changed, 184 insertions(+), 35 deletions(-)
- create mode 100644 lib/equalizer/decide.h
-
-diff --git a/lib/constellations_impl.cc b/lib/constellations_impl.cc
-index 0d8c889..b6c6127 100644
---- a/lib/constellations_impl.cc
-+++ b/lib/constellations_impl.cc
-@@ -39,7 +39,7 @@ constellation_bpsk_impl::~constellation_bpsk_impl() {}
- 
- unsigned int constellation_bpsk_impl::decision_maker(const gr_complex* sample)
- {
--    return (real(*sample) > 0);
-+    return decide(*sample);
- }
- 
- 
-@@ -71,7 +71,7 @@ constellation_qpsk_impl::~constellation_qpsk_impl() {}
- 
- unsigned int constellation_qpsk_impl::decision_maker(const gr_complex* sample)
- {
--    return 2 * (imag(*sample) > 0) + (real(*sample) > 0);
-+    return decide(*sample);
- }
- 
- 
-@@ -115,17 +115,7 @@ constellation_16qam_impl::~constellation_16qam_impl() {}
- 
- unsigned int constellation_16qam_impl::decision_maker(const gr_complex* sample)
- {
--    unsigned int ret = 0;
--    const float level = sqrt(float(0.1));
--    float re = sample->real();
--    float im = sample->imag();
--
--    ret |= re > 0;
--    ret |= (std::abs(re) < (2 * level)) << 1;
--    ret |= (im > 0) << 2;
--    ret |= (std::abs(im) < (2 * level)) << 3;
--
--    return ret;
-+    return decide(*sample);
- }
- 
- 
-@@ -217,17 +207,5 @@ constellation_64qam_impl::~constellation_64qam_impl() {}
- 
- unsigned int constellation_64qam_impl::decision_maker(const gr_complex* sample)
- {
--    unsigned int ret = 0;
--    const float level = sqrt(float(1 / 42.0));
--    float re = sample->real();
--    float im = sample->imag();
--
--    ret |= re > 0;
--    ret |= (std::abs(re) < (4 * level)) << 1;
--    ret |= (std::abs(re) < (6 * level) && std::abs(re) > (2 * level)) << 2;
--    ret |= (im > 0) << 3;
--    ret |= (std::abs(im) < (4 * level)) << 4;
--    ret |= (std::abs(im) < (6 * level) && std::abs(im) > (2 * level)) << 5;
--
--    return ret;
-+    return decide(*sample);
- }
-diff --git a/lib/constellations_impl.h b/lib/constellations_impl.h
-index 73dee54..97a6631 100644
---- a/lib/constellations_impl.h
-+++ b/lib/constellations_impl.h
-@@ -18,6 +18,7 @@
- #define INCLUDED_IEEE802_11_CONSTELLATIONS_IMPL_H
- 
- #include <ieee802_11/constellations.h>
-+#include <cmath>
- 
- namespace gr {
- namespace ieee802_11 {
-@@ -29,6 +30,9 @@ public:
-     ~constellation_bpsk_impl();
- 
-     unsigned int decision_maker(const gr_complex* sample);
-+
-+    //! The decision for one sample (decision_maker without the virtual call).
-+    static unsigned int decide(const gr_complex& sample) { return (real(sample) > 0); }
- };
- 
- 
-@@ -39,6 +43,12 @@ public:
-     ~constellation_qpsk_impl();
- 
-     unsigned int decision_maker(const gr_complex* sample);
-+
-+    //! The decision for one sample (decision_maker without the virtual call).
-+    static unsigned int decide(const gr_complex& sample)
-+    {
-+        return 2 * (imag(sample) > 0) + (real(sample) > 0);
-+    }
- };
- 
- 
-@@ -49,6 +59,22 @@ public:
-     ~constellation_16qam_impl();
- 
-     unsigned int decision_maker(const gr_complex* sample);
-+
-+    //! The decision for one sample (decision_maker without the virtual call).
-+    static unsigned int decide(const gr_complex& sample)
-+    {
-+        unsigned int ret = 0;
-+        const float level = sqrt(float(0.1));
-+        float re = sample.real();
-+        float im = sample.imag();
-+
-+        ret |= re > 0;
-+        ret |= (std::abs(re) < (2 * level)) << 1;
-+        ret |= (im > 0) << 2;
-+        ret |= (std::abs(im) < (2 * level)) << 3;
-+
-+        return ret;
-+    }
- };
- 
- 
-@@ -59,6 +85,24 @@ public:
-     ~constellation_64qam_impl();
- 
-     unsigned int decision_maker(const gr_complex* sample);
-+
-+    //! The decision for one sample (decision_maker without the virtual call).
-+    static unsigned int decide(const gr_complex& sample)
-+    {
-+        unsigned int ret = 0;
-+        const float level = sqrt(float(1 / 42.0));
-+        float re = sample.real();
-+        float im = sample.imag();
-+
-+        ret |= re > 0;
-+        ret |= (std::abs(re) < (4 * level)) << 1;
-+        ret |= (std::abs(re) < (6 * level) && std::abs(re) > (2 * level)) << 2;
-+        ret |= (im > 0) << 3;
-+        ret |= (std::abs(im) < (4 * level)) << 4;
-+        ret |= (std::abs(im) < (6 * level) && std::abs(im) > (2 * level)) << 5;
-+
-+        return ret;
-+    }
- };
- 
- 
-diff --git a/lib/equalizer/base.h b/lib/equalizer/base.h
-index 18edb82..825d8af 100644
---- a/lib/equalizer/base.h
-+++ b/lib/equalizer/base.h
-@@ -25,6 +25,15 @@ namespace gr {
- namespace ieee802_11 {
- namespace equalizer {
- 
-+//! a * b without the NaN/Inf recovery std::complex adds (a branch and a
-+//! library call per product, which also keeps loops from vectorizing).
-+//! The same result for finite values.
-+inline gr_complex cmul(const gr_complex& a, const gr_complex& b)
-+{
-+    return gr_complex(a.real() * b.real() - a.imag() * b.imag(),
-+                      a.real() * b.imag() + a.imag() * b.real());
-+}
-+
- class base
- {
- public:
 diff --git a/lib/equalizer/decide.h b/lib/equalizer/decide.h
 new file mode 100644
 index 0000000..7a97f0c
@@ -2183,15 +895,60 @@ index 0000000..7a97f0c
 +} // namespace gr
 +
 +#endif /* INCLUDED_IEEE802_11_EQUALIZER_DECIDE_H */
+diff --git a/lib/equalizer/lms.cc b/lib/equalizer/lms.cc
+index bb03c02..c788224 100644
+--- a/lib/equalizer/lms.cc
++++ b/lib/equalizer/lms.cc
+@@ -25,7 +25,7 @@ void lms::equalize(gr_complex* in,
+                    int n,
+                    gr_complex* symbols,
+                    uint8_t* bits,
+-                   std::shared_ptr<gr::digital::constellation> mod)
++                   const std::shared_ptr<gr::digital::constellation>& mod)
+ {
+ 
+     if (n == 0) {
+diff --git a/lib/equalizer/lms.h b/lib/equalizer/lms.h
+index 1e8e815..d0d0842 100644
+--- a/lib/equalizer/lms.h
++++ b/lib/equalizer/lms.h
+@@ -32,7 +32,7 @@ public:
+                           int n,
+                           gr_complex* symbols,
+                           uint8_t* bits,
+-                          std::shared_ptr<gr::digital::constellation> mod);
++                          const std::shared_ptr<gr::digital::constellation>& mod);
+ 
+ private:
+     double get_snr();
 diff --git a/lib/equalizer/ls.cc b/lib/equalizer/ls.cc
-index 573eaeb..11be095 100644
+index 23bf396..11be095 100644
 --- a/lib/equalizer/ls.cc
 +++ b/lib/equalizer/ls.cc
-@@ -57,11 +57,11 @@ void ls::equalize(gr_complex* in,
+@@ -25,7 +25,7 @@ void ls::equalize(gr_complex* in,
+                   int n,
+                   gr_complex* symbols,
+                   uint8_t* bits,
+-                  std::shared_ptr<gr::digital::constellation> mod)
++                  const std::shared_ptr<gr::digital::constellation>& mod)
+ {
+ 
+     if (n == 0) {
+@@ -45,6 +45,9 @@ void ls::equalize(gr_complex* in,
+         }
+ 
+         d_snr = 10 * std::log10(signal / noise / 2);
++        for (int i = 0; i < 64; i++) {
++            d_Hinv[i] = gr_complex(1, 0) / d_H[i];
++        }
+ 
+     } else {
+ 
+@@ -54,11 +57,11 @@ void ls::equalize(gr_complex* in,
                  (i < 6) || (i > 58)) {
                  continue;
              } else {
--                symbols[c] = in[i] * d_Hinv[i];
+-                symbols[c] = in[i] / d_H[i];
 -                bits[c] = mod->decision_maker(&symbols[c]);
 +                symbols[c] = cmul(in[i], d_Hinv[i]);
                  c++;
@@ -2202,7 +959,7 @@ index 573eaeb..11be095 100644
  }
  
 diff --git a/lib/equalizer/ls.h b/lib/equalizer/ls.h
-index 6aa1daf..5b985da 100644
+index f3972f6..5b985da 100644
 --- a/lib/equalizer/ls.h
 +++ b/lib/equalizer/ls.h
 @@ -19,6 +19,7 @@
@@ -2213,16 +970,49 @@ index 6aa1daf..5b985da 100644
  #include <vector>
  
  namespace gr {
-@@ -38,6 +39,7 @@ public:
+@@ -32,11 +33,13 @@ public:
+                           int n,
+                           gr_complex* symbols,
+                           uint8_t* bits,
+-                          std::shared_ptr<gr::digital::constellation> mod);
++                          const std::shared_ptr<gr::digital::constellation>& mod);
+     virtual double get_snr();
+ 
  private:
      double d_snr;
-     gr_complex d_Hinv[64]; // 1 / d_H, once per frame instead of a division per carrier
++    gr_complex d_Hinv[64]; // 1 / d_H, once per frame instead of a division per carrier
 +    decider d_decide;
  };
  
  } // namespace equalizer
+diff --git a/lib/equalizer/sta.cc b/lib/equalizer/sta.cc
+index 0a9a30f..2755248 100644
+--- a/lib/equalizer/sta.cc
++++ b/lib/equalizer/sta.cc
+@@ -25,7 +25,7 @@ void sta::equalize(gr_complex* in,
+                    int n,
+                    gr_complex* symbols,
+                    uint8_t* bits,
+-                   std::shared_ptr<gr::digital::constellation> mod)
++                   const std::shared_ptr<gr::digital::constellation>& mod)
+ {
+ 
+     if (n == 0) {
+diff --git a/lib/equalizer/sta.h b/lib/equalizer/sta.h
+index 8e6cb1a..7462a2e 100644
+--- a/lib/equalizer/sta.h
++++ b/lib/equalizer/sta.h
+@@ -32,7 +32,7 @@ public:
+                           int n,
+                           gr_complex* symbols,
+                           uint8_t* bits,
+-                          std::shared_ptr<gr::digital::constellation> mod);
++                          const std::shared_ptr<gr::digital::constellation>& mod);
+     double get_snr();
+ 
+ private:
 diff --git a/lib/frame_equalizer_impl.cc b/lib/frame_equalizer_impl.cc
-index 4ca4301..96205c2 100644
+index 253489a..96205c2 100644
 --- a/lib/frame_equalizer_impl.cc
 +++ b/lib/frame_equalizer_impl.cc
 @@ -21,6 +21,7 @@
@@ -2233,10 +1023,28 @@ index 4ca4301..96205c2 100644
  #include "utils.h"
  #include <gnuradio/io_signature.h>
  
-@@ -143,19 +144,33 @@ int frame_equalizer_impl::general_work(int noutput_items,
-     // Interned once: string_to_symbol takes a global lock on every call.
-     static const pmt::pmt_t WIFI_START = pmt::string_to_symbol("wifi_start");
+@@ -113,6 +114,14 @@ void frame_equalizer_impl::forecast(int noutput_items,
+     ninput_items_required[0] = noutput_items;
+ }
  
++bool frame_equalizer_impl::start()
++{
++    // Building and posting a PDU per OFDM symbol costs more than equalizing
++    // it; skip it when nothing listens on "symbols".
++    d_publish_symbols = !pmt::is_null(message_subscribers(pmt::mp("symbols")));
++    return block::start();
++}
++
+ int frame_equalizer_impl::general_work(int noutput_items,
+                                        gr_vector_int& ninput_items,
+                                        gr_vector_const_void_star& input_items,
+@@ -132,19 +141,36 @@ int frame_equalizer_impl::general_work(int noutput_items,
+     dout << "FRAME EQUALIZER: input " << ninput_items[0] << "  output " << noutput_items
+          << std::endl;
+ 
++    // Interned once: string_to_symbol takes a global lock on every call.
++    static const pmt::pmt_t WIFI_START = pmt::string_to_symbol("wifi_start");
++
 +    // The frame starts in this call's input, looked up once (not once per
 +    // symbol); in offset order, ties in the order they were returned.
 +    get_tags_in_window(tags, 0, 0, ninput_items[0], WIFI_START);
@@ -2247,7 +1055,7 @@ index 4ca4301..96205c2 100644
 +
      while ((i < ninput_items[0]) && (o < noutput_items)) {
  
--        get_tags_in_window(tags, 0, i, i + 1, WIFI_START);
+-        get_tags_in_window(tags, 0, i, i + 1, pmt::string_to_symbol("wifi_start"));
 +        const uint64_t abs_i = nitems_read(0) + i;
 +        while (next_tag < tags.size() && tags[next_tag].offset < abs_i) {
 +            next_tag++;
@@ -2271,57 +1079,868 @@ index 4ca4301..96205c2 100644
              d_er = 0;
  
              dout << "epsilon: " << d_epsilon0 << std::endl;
-@@ -176,8 +191,8 @@ int frame_equalizer_impl::general_work(int noutput_items,
-             const gr_complex step = exp(gr_complex(0, a));
-             gr_complex rot = exp(gr_complex(0, -32 * a));
-             for (int i = 0; i < 64; i++) {
--                current_symbol[i] *= rot;
--                rot *= step;
+@@ -158,11 +184,16 @@ int frame_equalizer_impl::general_work(int noutput_items,
+ 
+         std::memcpy(current_symbol, in + i * 64, 64 * sizeof(gr_complex));
+ 
+-        // compensate sampling offset
+-        for (int i = 0; i < 64; i++) {
+-            current_symbol[i] *= exp(gr_complex(0,
+-                                                2 * M_PI * d_current_symbol * 80 *
+-                                                    (d_epsilon0 + d_er) * (i - 32) / 64));
++        // compensate sampling offset; the phase is linear in the subcarrier
++        // index, so advance a phasor instead of a sin/cos per subcarrier
++        {
++            const float a = 2 * M_PI * d_current_symbol * 80 * (d_epsilon0 + d_er) / 64;
++            const gr_complex step = exp(gr_complex(0, a));
++            gr_complex rot = exp(gr_complex(0, -32 * a));
++            for (int i = 0; i < 64; i++) {
 +                current_symbol[i] = equalizer::cmul(current_symbol[i], rot);
 +                rot = equalizer::cmul(rot, step);
-             }
++            }
          }
  
-@@ -215,7 +230,7 @@ int frame_equalizer_impl::general_work(int noutput_items,
+         gr_complex p = equalizer::base::POLARITY[(d_current_symbol - 2) % 127];
+@@ -197,8 +228,9 @@ int frame_equalizer_impl::general_work(int noutput_items,
+         }
+ 
          // compensate residual frequency offset
-         const gr_complex beta_rot = exp(gr_complex(0, -beta));
++        const gr_complex beta_rot = exp(gr_complex(0, -beta));
          for (int i = 0; i < 64; i++) {
--            current_symbol[i] *= beta_rot;
+-            current_symbol[i] *= exp(gr_complex(0, -beta));
 +            current_symbol[i] = equalizer::cmul(current_symbol[i], beta_rot);
          }
  
          // update estimate of residual frequency offset
--- 
-2.43.0
-
-
-From 00df884728d14372076c8d89b53a1d1994e502f9 Mon Sep 17 00:00:00 2001
-From: Gabriel Lando <gabriellando@hotmail.com>
-Date: Tue, 17 Nov 2026 21:22:02 +0000
-Subject: [PATCH 8/9] viterbi_decoder: AVX2 butterfly, vectorized best-state
- search, no modulos
-
-With frames decoded in parallel the Viterbi decoder is again most of the
-receiver's CPU at 80 MHz:
-
-- the butterfly runs both 128-bit halves of its SSE2 loop in one 256-bit
-  vector when the CPU has AVX2 (chosen at run time; SSE2 otherwise);
-- the best final state (largest metric, lowest state among equals) and the
-  smallest metric come from SSE2 max/min and a compare mask instead of a
-  scalar scan of the 64 states;
-- the traceback and the depuncturer keep their positions with counters
-  instead of a modulo per step or bit.
-
-Decoded output is identical to the previous decoder for 19200 frames
-(all eight encodings, 1 to 1528 bytes, random and noisy-codeword input);
-AddressSanitizer clean. Capture of saturated 64-QAM 3/4 at 20 MS/s, 4
-decoding threads: 78 -> 97.5 MS/s, same frames.
----
- lib/viterbi_decoder/base.cc                |  29 +++--
- lib/viterbi_decoder/viterbi_decoder_x86.cc | 141 ++++++++++++++++++---
- lib/viterbi_decoder/viterbi_decoder_x86.h  |   6 +
- 3 files changed, 145 insertions(+), 31 deletions(-)
-
+@@ -249,10 +281,11 @@ int frame_equalizer_impl::general_work(int noutput_items,
+ 
+         if (d_current_symbol > 2) {
+             o++;
+-            pmt::pmt_t pdu = pmt::make_dict();
+-            message_port_pub(
+-                pmt::mp("symbols"),
+-                pmt::cons(pmt::make_dict(), pmt::init_c32vector(48, symbols)));
++            if (d_publish_symbols) {
++                message_port_pub(
++                    pmt::mp("symbols"),
++                    pmt::cons(pmt::make_dict(), pmt::init_c32vector(48, symbols)));
++            }
+         }
+ 
+         i++;
+diff --git a/lib/frame_equalizer_impl.h b/lib/frame_equalizer_impl.h
+index b9fe931..e71d81c 100644
+--- a/lib/frame_equalizer_impl.h
++++ b/lib/frame_equalizer_impl.h
+@@ -37,6 +37,7 @@ public:
+     void set_bandwidth(double bw);
+     void set_frequency(double freq);
+ 
++    bool start() override;
+     void forecast(int noutput_items, gr_vector_int& ninput_items_required);
+     int general_work(int noutput_items,
+                      gr_vector_int& ninput_items,
+@@ -49,6 +50,7 @@ private:
+     void deinterleave(uint8_t* rx_bits);
+ 
+     equalizer::base* d_equalizer;
++    bool d_publish_symbols = true; // anything subscribed to "symbols"
+     gr::thread::mutex d_mutex;
+     std::vector<gr::tag_t> tags;
+     bool d_debug;
+diff --git a/lib/mac.cc b/lib/mac.cc
+index 62f55e5..2bd7037 100644
+--- a/lib/mac.cc
++++ b/lib/mac.cc
+@@ -83,7 +83,6 @@ public:
+         // TODO: check for frame type to determine header size
+         pmt::pmt_t blob(pmt::cdr(msg));
+         const char* mpdu = reinterpret_cast<const char*>(pmt::blob_data(blob));
+-        std::cout << "pdu len " << pmt::blob_length(blob) << std::endl;
+         pmt::pmt_t msdu = pmt::make_blob(mpdu + 24, pmt::blob_length(blob) - 24);
+ 
+         message_port_pub(pmt::mp("app out"), pmt::cons(pmt::car(msg), msdu));
+diff --git a/lib/sync_long.cc b/lib/sync_long.cc
+index 544fcfd..35cb18a 100644
+--- a/lib/sync_long.cc
++++ b/lib/sync_long.cc
+@@ -21,33 +21,34 @@
+ #include <ieee802_11/sync_long.h>
+ #include <volk/volk.h>
+ 
+-#include <list>
++#include <algorithm>
+ #include <tuple>
++#include <vector>
+ 
+ using namespace gr::ieee802_11;
+ using namespace std;
+ 
+ 
+-bool compare_abs(const std::pair<gr_complex, int>& first,
+-                 const std::pair<gr_complex, int>& second)
+-{
+-    return abs(get<0>(first)) > abs(get<0>(second));
+-}
+ 
+ class sync_long_impl : public sync_long
+ {
+ 
+ public:
+     sync_long_impl(unsigned int sync_length, bool log, bool debug)
++        // Input 1 is input 0 delayed by sync_length samples. It may be left
++        // unconnected: the block then keeps the last sync_length samples of
++        // input 0 itself and reads the delayed stream from them, which saves
++        // a delay block and a stream buffer (a copy of every sample).
+         : block("sync_long",
+-                gr::io_signature::make2(2, 2, sizeof(gr_complex), sizeof(gr_complex)),
++                gr::io_signature::make(1, 2, sizeof(gr_complex)),
+                 gr::io_signature::make(1, 1, sizeof(gr_complex))),
+           d_fir(gr::filter::kernel::fir_filter_ccc(LONG)),
+           d_log(log),
+           d_debug(debug),
+           d_offset(0),
+           d_state(SYNC),
+-          SYNC_LENGTH(sync_length)
++          SYNC_LENGTH(sync_length),
++          d_hist(sync_length, gr_complex(0, 0))
+     {
+ 
+         set_tag_propagation_policy(block::TPP_DONT);
+@@ -65,13 +66,25 @@ public:
+     {
+ 
+         const gr_complex* in = (const gr_complex*)input_items[0];
+-        const gr_complex* in_delayed = (const gr_complex*)input_items[1];
++        // One input: the delayed stream comes from d_hist (the SYNC_LENGTH
++        // samples before in[0]) and then from in itself.
++        const bool own_delay = input_items.size() == 1;
++        const gr_complex* in_delayed =
++            own_delay ? nullptr : (const gr_complex*)input_items[1];
++        auto delayed = [&](int k) -> gr_complex {
++            if (!own_delay) {
++                return in_delayed[k];
++            }
++            return k < SYNC_LENGTH ? d_hist[k] : in[k - SYNC_LENGTH];
++        };
+         gr_complex* out = (gr_complex*)output_items[0];
+ 
+         dout << "LONG ninput[0] " << ninput_items[0] << "   ninput[1] " << ninput_items[1]
+              << "  noutput " << noutput << "   state " << d_state << std::endl;
+ 
+-        int ninput = std::min(std::min(ninput_items[0], ninput_items[1]), 8192);
++        int ninput = std::min(
++            own_delay ? ninput_items[0] : std::min(ninput_items[0], ninput_items[1]),
++            8192);
+ 
+         const uint64_t nread = nitems_read(0);
+         get_tags_in_range(d_tags, 0, nread, nread + ninput);
+@@ -123,10 +136,17 @@ public:
+ 
+             break;
+ 
+-        case COPY:
+-            while (i < ninput && o < noutput) {
++        case COPY: {
++            // Same phasor recurrence as sync_short: one multiply per sample
++            // instead of a sin/cos, re-anchored every 512 samples.
++            gr_complex rot = exp(gr_complex(0, d_offset * d_freq_offset));
++            const gr_complex step = exp(gr_complex(0, d_freq_offset));
++            // Position inside the current 80-sample symbol after the long
++            // preamble, kept as a counter instead of a modulo per sample.
++            int rel = d_offset - d_frame_start;
++            int pos = rel >= 128 ? (rel - 128) % 80 : -1;
+ 
+-                int rel = d_offset - d_frame_start;
++            while (i < ninput && o < noutput) {
+ 
+                 if (!rel) {
+                     add_item_tag(0,
+@@ -136,16 +156,26 @@ public:
+                                  pmt::string_to_symbol(name()));
+                 }
+ 
+-                if (rel >= 0 && (rel < 128 || ((rel - 128) % 80) > 15)) {
+-                    out[o] = in_delayed[i] * exp(gr_complex(0, d_offset * d_freq_offset));
++                if (rel >= 0 && (rel < 128 || pos > 15)) {
++                    out[o] = delayed(i) * rot;
+                     o++;
+                 }
++                rel++;
++                if (rel >= 128) {
++                    pos = (pos == 79) ? 0 : pos + 1;
++                }
+ 
+                 i++;
+                 d_offset++;
++                if ((d_offset & 511) == 0) {
++                    rot = exp(gr_complex(0, d_offset * d_freq_offset));
++                } else {
++                    rot *= step;
++                }
+             }
+ 
+             break;
++        }
+ 
+         case RESET: {
+             while (o < noutput) {
+@@ -166,8 +196,19 @@ public:
+         dout << "produced : " << o << " consumed: " << i << std::endl;
+ 
+         d_count += o;
++        if (own_delay && i > 0) {
++            // Keep the SYNC_LENGTH samples before the next unconsumed one.
++            if (i >= SYNC_LENGTH) {
++                std::copy(in + i - SYNC_LENGTH, in + i, d_hist.begin());
++            } else {
++                std::move(d_hist.begin() + i, d_hist.end(), d_hist.begin());
++                std::copy(in, in + i, d_hist.end() - i);
++            }
++        }
+         consume(0, i);
+-        consume(1, i);
++        if (!own_delay) {
++            consume(1, i);
++        }
+         return o;
+     }
+ 
+@@ -176,25 +217,32 @@ public:
+ 
+         // in sync state we need at least a symbol to correlate
+         // with the pattern
+-        if (d_state == SYNC) {
+-            ninput_items_required[0] = 64;
+-            ninput_items_required[1] = 64;
+-
+-        } else {
+-            ninput_items_required[0] = noutput_items;
+-            ninput_items_required[1] = noutput_items;
++        for (auto& r : ninput_items_required) {
++            r = (d_state == SYNC) ? 64 : noutput_items;
+         }
+     }
+ 
+     void search_frame_start()
+     {
+ 
+-        // sort list (highest correlation first)
++        // The four highest correlations, highest first: only those are
++        // used. A partial selection on |x|^2, with the earlier offset first
++        // among equals (the stable full sort of the original gives the same
++        // order), instead of sorting all SYNC_LENGTH by |x|.
+         assert(d_cor.size() == SYNC_LENGTH);
+-        d_cor.sort(compare_abs);
+-
+-        // copy list in vector for nicer access
+-        vector<pair<gr_complex, int>> vec(d_cor.begin(), d_cor.end());
++        d_mag.resize(d_cor.size());
++        d_idx.resize(d_cor.size());
++        for (size_t k = 0; k < d_cor.size(); k++) {
++            d_mag[k] = std::norm(get<0>(d_cor[k]));
++            d_idx[k] = k;
++        }
++        std::partial_sort(d_idx.begin(), d_idx.begin() + 4, d_idx.end(), [this](int a, int b) {
++            return d_mag[a] > d_mag[b] || (d_mag[a] == d_mag[b] && a < b);
++        });
++        pair<gr_complex, int> vec[4];
++        for (int k = 0; k < 4; k++) {
++            vec[k] = d_cor[d_idx[k]];
++        }
+         d_cor.clear();
+ 
+         // in case we don't find anything use SYNC_LENGTH
+@@ -238,13 +286,16 @@ private:
+     double d_freq_offset_short;
+ 
+     gr_complex* d_correlation;
+-    list<pair<gr_complex, int>> d_cor;
++    vector<pair<gr_complex, int>> d_cor;
++    vector<float> d_mag;
++    vector<int> d_idx;
+     std::vector<gr::tag_t> d_tags;
+     gr::filter::kernel::fir_filter_ccc d_fir;
+ 
+     const bool d_log;
+     const bool d_debug;
+     const int SYNC_LENGTH;
++    std::vector<gr_complex> d_hist; // one input: the SYNC_LENGTH samples before in[0]
+ 
+     static const std::vector<gr_complex> LONG;
+ };
+diff --git a/lib/sync_short_fused.cc b/lib/sync_short_fused.cc
+new file mode 100644
+index 0000000..756f19b
+--- /dev/null
++++ b/lib/sync_short_fused.cc
+@@ -0,0 +1,336 @@
++/*
++ * Copyright (C) 2013, 2016 Bastian Bloessl <bloessl@ccs-labs.org>
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++#include "utils.h"
++#include <gnuradio/io_signature.h>
++#include <ieee802_11/sync_short_fused.h>
++#include <volk/volk.h>
++
++#include <algorithm>
++#include <iostream>
++#include <limits>
++#include <vector>
++
++using namespace gr::ieee802_11;
++
++static const int MIN_GAP = 480;
++static const int MAX_SAMPLES = 540 * 80;
++
++// Schmidl-Cox front-end geometry, as wired in front of sync_short in the
++// examples: short training symbol period, autocorrelation window and power
++// window (autocorrelation window + lag).
++static const int LAG = 16;
++static const int COR_WIN = 48;
++static const int PWR_WIN = COR_WIN + LAG;
++static const int HIST = PWR_WIN - 1; // past samples needed for sample n
++
++class sync_short_fused_impl : public sync_short_fused
++{
++
++public:
++    sync_short_fused_impl(double threshold,
++                          unsigned int min_plateau,
++                          bool log,
++                          bool debug,
++                          double power_gate)
++        : block("sync_short_fused",
++                gr::io_signature::make(1, 1, sizeof(gr_complex)),
++                gr::io_signature::make(1, 1, sizeof(gr_complex))),
++          d_log(log),
++          d_debug(debug),
++          d_state(SEARCH),
++          d_plateau(0),
++          d_freq_offset(0),
++          d_copied(0),
++          MIN_PLATEAU(min_plateau),
++          d_threshold(threshold),
++          d_threshold2(threshold * threshold),
++          d_gate(power_gate),
++          d_buf(HIST, gr_complex(0, 0)),
++          d_mins(FLOOR_BLOCKS, std::numeric_limits<double>::infinity())
++    {
++
++        set_tag_propagation_policy(block::TPP_DONT);
++    }
++
++    int general_work(int noutput_items,
++                     gr_vector_int& ninput_items,
++                     gr_vector_const_void_star& input_items,
++                     gr_vector_void_star& output_items)
++    {
++
++        const gr_complex* in = (const gr_complex*)input_items[0];
++        gr_complex* out = (gr_complex*)output_items[0];
++
++        int noutput = noutput_items;
++        int ninput = ninput_items[0];
++        if (ninput <= 0) {
++            return 0;
++        }
++
++        // Contiguous view with the HIST samples preceding this call in front,
++        // so x[n - k] is valid for every k <= HIST. The stream starts from
++        // zeros, as the delay and moving-average blocks it replaces did.
++        // The buffers only grow; d_buf[0, HIST) holds the history.
++        if (d_buf.size() < static_cast<size_t>(HIST + ninput)) {
++            d_buf.resize(HIST + ninput);
++            d_prod.resize(COR_WIN - 1 + ninput);
++            d_pow.resize(HIST + ninput);
++        }
++        in_ = in;
++        x = d_buf.data() + HIST;
++        P = d_prod.data() + (COR_WIN - 1);
++        W = d_pow.data() + HIST;
++
++        // Per-sample terms, P[m] = x[m] conj(x[m - LAG]) and W[m] = |x[m]|^2,
++        // in SIMD passes, so the sliding windows below are just an add and a
++        // subtract per sample. The terms that reach into the history first,
++        // the rest block by block, only as far as the loops below get: a call
++        // stops at every frame start, and computing the whole input each time
++        // redid it many times over on a busy channel.
++        volk_32fc_x2_multiply_conjugate_32fc(
++            d_prod.data(), x - (COR_WIN - 1), x - (COR_WIN - 1) - LAG, COR_WIN - 1);
++        volk_32fc_magnitude_squared_32f(d_pow.data(), x - HIST, HIST);
++        d_filled = 0;
++        ensure(1);
++        init_sums();
++
++        int consumed = 0;
++        int produced = 0;
++
++        switch (d_state) {
++
++        case SEARCH: {
++            int i;
++
++            for (i = 0; i < ninput; i++) {
++                if (i == d_filled) {
++                    ensure(std::min(ninput, i + BLOCK));
++                }
++                if (i) {
++                    advance(i);
++                }
++                track_floor();
++                if (above_threshold() && !gated()) {
++                    if (d_plateau < MIN_PLATEAU) {
++                        d_plateau++;
++
++                    } else {
++                        d_state = COPY;
++                        d_copied = 0;
++                        d_freq_offset = arg(acc()) / 16;
++                        d_plateau = 0;
++                        insert_tag(nitems_written(0), d_freq_offset, nitems_read(0) + i);
++                        dout << "SHORT Frame!" << std::endl;
++                        break;
++                    }
++                } else {
++                    d_plateau = 0;
++                }
++            }
++
++            consumed = i;
++            break;
++        }
++
++        case COPY: {
++
++            // Frequency correction phasor, advanced by one multiply per sample
++            // instead of a sin/cos per sample; re-anchored to the exact value
++            // every 512 samples so float error cannot accumulate.
++            gr_complex rot = exp(gr_complex(0, -d_freq_offset * d_copied));
++            const gr_complex step = exp(gr_complex(0, -d_freq_offset));
++
++            int o = 0;
++            while (o < ninput && o < noutput && d_copied < MAX_SAMPLES) {
++                if (o == d_filled) {
++                    ensure(std::min(ninput, o + BLOCK));
++                }
++                if (o) {
++                    advance(o);
++                }
++                track_floor();
++                if (above_threshold() && !gated()) {
++                    if (d_plateau < MIN_PLATEAU) {
++                        d_plateau++;
++
++                        // there's another frame
++                    } else if (d_copied > MIN_GAP) {
++                        d_copied = 0;
++                        d_plateau = 0;
++                        d_freq_offset = arg(acc()) / 16;
++                        insert_tag(
++                            nitems_written(0) + o, d_freq_offset, nitems_read(0) + o);
++                        dout << "SHORT Frame!" << std::endl;
++                        break;
++                    }
++
++                } else {
++                    d_plateau = 0;
++                }
++
++                out[o] = x[o - LAG] * rot;
++                o++;
++                d_copied++;
++                if ((d_copied & 511) == 0) {
++                    rot = exp(gr_complex(0, -d_freq_offset * d_copied));
++                } else {
++                    rot *= step;
++                }
++            }
++
++            if (d_copied == MAX_SAMPLES) {
++                d_state = SEARCH;
++            }
++
++            dout << "SHORT copied " << o << std::endl;
++
++            consumed = o;
++            produced = o;
++            break;
++        }
++
++        default:
++            throw std::runtime_error("sync short fused: unknown state");
++        }
++
++        // Keep the HIST samples preceding the first unconsumed one (copied
++        // in, as consumed <= d_filled).
++        std::copy(d_buf.begin() + consumed,
++                  d_buf.begin() + consumed + HIST,
++                  d_buf.begin());
++
++        consume_each(consumed);
++        return produced;
++    }
++
++    void insert_tag(uint64_t item, double freq_offset, uint64_t input_item)
++    {
++        mylog("frame start at in: {} out: {}", item, input_item);
++
++        const pmt::pmt_t key = pmt::string_to_symbol("wifi_start");
++        const pmt::pmt_t value = pmt::from_double(freq_offset);
++        const pmt::pmt_t srcid = pmt::string_to_symbol(name());
++        add_item_tag(0, item, key, value, srcid);
++    }
++
++private:
++    static constexpr int BLOCK = 2048;
++
++    // Copies in the input and computes P and W for samples [d_filled, end).
++    void ensure(int end)
++    {
++        if (end <= d_filled) {
++            return;
++        }
++        const int n = end - d_filled;
++        std::copy(in_ + d_filled, in_ + end, x + d_filled);
++        volk_32fc_x2_multiply_conjugate_32fc(
++            d_prod.data() + (COR_WIN - 1) + d_filled, x + d_filled, x + d_filled - LAG, n);
++        volk_32fc_magnitude_squared_32f(d_pow.data() + HIST + d_filled, x + d_filled, n);
++        d_filled = end;
++    }
++
++    // Running sums for sample 0 of this call, built from the history. They are
++    // rebuilt every call, so rounding cannot accumulate across calls.
++    void init_sums()
++    {
++        d_acc = 0;
++        d_pwr = 0;
++        for (int k = 0; k < COR_WIN; k++) {
++            d_acc += std::complex<double>(P[-k]);
++        }
++        for (int k = 0; k < PWR_WIN; k++) {
++            d_pwr += W[-k];
++        }
++    }
++
++    // Slide both windows from sample n - 1 to sample n.
++    void advance(int n)
++    {
++        d_acc += std::complex<double>(P[n] - P[n - COR_WIN]);
++        d_pwr += W[n] - W[n - PWR_WIN];
++    }
++
++    gr_complex acc() const { return gr_complex(d_acc.real(), d_acc.imag()); }
++    // |acc| / pwr > threshold, without the sqrt and divide. Same decision:
++    // when pwr is 0 the window is all zeros and both forms are false.
++    bool above_threshold() const
++    {
++        return std::norm(d_acc) > d_threshold2 * d_pwr * d_pwr;
++    }
++
++    // Power floor for the gate: the lowest window power of each block of
++    // FLOOR_BLOCK samples, the floor the lowest of the last FLOOR_BLOCKS.
++    static constexpr int FLOOR_BLOCK = 1024;
++    static constexpr int FLOOR_BLOCKS = 64;
++
++    void track_floor()
++    {
++        if (d_gate <= 0) {
++            return;
++        }
++        if (d_pwr < d_blk_min) {
++            d_blk_min = d_pwr;
++        }
++        if (++d_blk_n == FLOOR_BLOCK) {
++            d_mins[d_min_pos] = d_blk_min;
++            d_min_pos = (d_min_pos + 1 == FLOOR_BLOCKS) ? 0 : d_min_pos + 1;
++            d_floor = *std::min_element(d_mins.begin(), d_mins.end());
++            d_blk_min = std::numeric_limits<double>::infinity();
++            d_blk_n = 0;
++        }
++    }
++
++    // Below the gate: not a frame however high the autocorrelation (no
++    // gating until the first block has set a floor).
++    bool gated() const { return d_gate > 0 && d_pwr < d_gate * d_floor; }
++
++    enum { SEARCH, COPY } d_state;
++    int d_copied;
++    int d_plateau;
++    float d_freq_offset;
++    const double d_threshold;
++    const double d_threshold2;
++    const double d_gate;
++    std::vector<double> d_mins;
++    int d_min_pos = 0;
++    int d_blk_n = 0;
++    double d_blk_min = std::numeric_limits<double>::infinity();
++    double d_floor = std::numeric_limits<double>::infinity();
++    const bool d_log;
++    const bool d_debug;
++    const unsigned int MIN_PLATEAU;
++
++    std::vector<gr_complex> d_buf;
++    std::vector<gr_complex> d_prod;
++    std::vector<float> d_pow;
++    gr_complex* x = nullptr;
++    const gr_complex* in_ = nullptr;
++    int d_filled = 0;
++    const gr_complex* P = nullptr;
++    const float* W = nullptr;
++    std::complex<double> d_acc;
++    double d_pwr = 0;
++};
++
++sync_short_fused::sptr
++sync_short_fused::make(
++    double threshold, unsigned int min_plateau, bool log, bool debug, double power_gate)
++{
++    return gnuradio::get_initial_sptr(
++        new sync_short_fused_impl(threshold, min_plateau, log, debug, power_gate));
++}
+diff --git a/lib/utils.cc b/lib/utils.cc
+index ab6f11a..d7bc9fd 100644
+--- a/lib/utils.cc
++++ b/lib/utils.cc
+@@ -17,8 +17,10 @@
+ #include "utils.h"
+ 
+ #include <math.h>
++#include <algorithm>
+ #include <cassert>
+ #include <cstring>
++#include <type_traits>
+ 
+ using gr::ieee802_11::BPSK_1_2;
+ using gr::ieee802_11::BPSK_3_4;
+@@ -135,16 +137,22 @@ void frame_param::print()
+ 
+ void scramble(const char* in, char* out, frame_param& frame, char initial_state)
+ {
+-
++    // The scrambler (x^7 + x^4 + 1, maximal length) repeats every 127 bits
++    // from any state, so generate one period and XOR it in block by block.
++    char seq[127];
+     int state = initial_state;
+-    int feedback;
+-
+-    for (int i = 0; i < frame.n_data_bits; i++) {
+-
+-        feedback = (!!(state & 64)) ^ (!!(state & 8));
+-        out[i] = feedback ^ in[i];
++    for (int i = 0; i < 127; i++) {
++        const int feedback = ((state >> 6) ^ (state >> 3)) & 1;
++        seq[i] = feedback;
+         state = ((state << 1) & 0x7e) | feedback;
+     }
++
++    for (int i = 0; i < frame.n_data_bits; i += 127) {
++        const int n = std::min(127, frame.n_data_bits - i);
++        for (int k = 0; k < n; k++) {
++            out[i + k] = in[i + k] ^ seq[k];
++        }
++    }
+ }
+ 
+ 
+@@ -171,50 +179,69 @@ void convolutional_encoding(const char* in, char* out, frame_param& frame)
+ 
+     int state = 0;
+ 
++    // Each output bit is the parity of the register under a generator mask
++    // (same as ones() % 2, without counting bit by bit).
+     for (int i = 0; i < frame.n_data_bits; i++) {
+         assert(in[i] == 0 || in[i] == 1);
+         state = ((state << 1) & 0x7e) | in[i];
+-        out[i * 2] = ones(state & 0155) % 2;
+-        out[i * 2 + 1] = ones(state & 0117) % 2;
++        out[i * 2] = __builtin_parity(state & 0155);
++        out[i * 2 + 1] = __builtin_parity(state & 0117);
+     }
+ }
+ 
+ 
+ void puncturing(const char* in, char* out, frame_param& frame, ofdm_param& ofdm)
+ {
++    // One loop per code rate, with a running position in the puncturing
++    // pattern instead of a switch and a modulo per bit.
++    const int n = frame.n_data_bits * 2;
++    switch (ofdm.encoding) {
++    case BPSK_1_2:
++    case QPSK_1_2:
++    case QAM16_1_2:
++        memcpy(out, in, n);
++        break;
+ 
+-    int mod;
+-
+-    for (int i = 0; i < frame.n_data_bits * 2; i++) {
+-        switch (ofdm.encoding) {
+-        case BPSK_1_2:
+-        case QPSK_1_2:
+-        case QAM16_1_2:
+-            *out = in[i];
+-            out++;
+-            break;
+-
+-        case QAM64_2_3:
+-            if (i % 4 != 3) {
+-                *out = in[i];
+-                out++;
++    case QAM64_2_3: {
++        // Keep 3 of every 4 bits.
++        int i = 0;
++        for (; i + 4 <= n; i += 4) {
++            out[0] = in[i];
++            out[1] = in[i + 1];
++            out[2] = in[i + 2];
++            out += 3;
++        }
++        for (; i < n; i++) {
++            if ((i & 3) != 3) {
++                *out++ = in[i];
+             }
+-            break;
+-
+-        case BPSK_3_4:
+-        case QPSK_3_4:
+-        case QAM16_3_4:
+-        case QAM64_3_4:
+-            mod = i % 6;
+-            if (!(mod == 3 || mod == 4)) {
+-                *out = in[i];
+-                out++;
++        }
++        break;
++    }
++
++    case BPSK_3_4:
++    case QPSK_3_4:
++    case QAM16_3_4:
++    case QAM64_3_4: {
++        // Keep bits 0, 1, 2 and 5 of every 6.
++        int i = 0;
++        for (; i + 6 <= n; i += 6) {
++            out[0] = in[i];
++            out[1] = in[i + 1];
++            out[2] = in[i + 2];
++            out[3] = in[i + 5];
++            out += 4;
++        }
++        for (int mod = 0; i < n; i++, mod++) {
++            if (mod != 3 && mod != 4) {
++                *out++ = in[i];
+             }
+-            break;
+-        default:
+-            assert(false);
+-            break;
+         }
++        break;
++    }
++    default:
++        assert(false);
++        break;
+     }
+ }
+ 
+@@ -236,12 +263,22 @@ void interleave(
+         second[i] = 16 * i - (n_cbps - 1) * int(floor(16.0 * i / n_cbps));
+     }
+ 
++    // The two permutations composed once, not per bit.
++    int perm[MAX_BITS_PER_SYM];
++    for (int k = 0; k < n_cbps; k++) {
++        perm[k] = second[first[k]];
++    }
++
+     for (int i = 0; i < frame.n_sym; i++) {
+-        for (int k = 0; k < n_cbps; k++) {
+-            if (reverse) {
+-                out[i * n_cbps + second[first[k]]] = in[i * n_cbps + k];
+-            } else {
+-                out[i * n_cbps + k] = in[i * n_cbps + second[first[k]]];
++        const char* sym_in = in + i * n_cbps;
++        char* sym_out = out + i * n_cbps;
++        if (reverse) {
++            for (int k = 0; k < n_cbps; k++) {
++                sym_out[perm[k]] = sym_in[k];
++            }
++        } else {
++            for (int k = 0; k < n_cbps; k++) {
++                sym_out[k] = sym_in[perm[k]];
+             }
+         }
+     }
+@@ -251,15 +288,37 @@ void interleave(
+ void split_symbols(const char* in, char* out, frame_param& frame, ofdm_param& ofdm)
+ {
+ 
+-    int symbols = frame.n_sym * 48;
++    const int symbols = frame.n_sym * 48;
+ 
+-    for (int i = 0; i < symbols; i++) {
+-        out[i] = 0;
+-        for (int k = 0; k < ofdm.n_bpsc; k++) {
+-            assert(*in == 1 || *in == 0);
+-            out[i] |= (*in << k);
+-            in++;
++    // Bit k of each group of n_bpsc bits becomes bit k of the symbol; the
++    // loop count is a constant in each case, so the compiler unrolls it.
++    auto pack = [&](auto n_bpsc) {
++        for (int i = 0; i < symbols; i++) {
++            char v = 0;
++            for (int k = 0; k < n_bpsc; k++) {
++                assert(in[k] == 1 || in[k] == 0);
++                v |= in[k] << k;
++            }
++            out[i] = v;
++            in += n_bpsc;
+         }
++    };
++    switch (ofdm.n_bpsc) {
++    case 1:
++        pack(std::integral_constant<int, 1>());
++        break;
++    case 2:
++        pack(std::integral_constant<int, 2>());
++        break;
++    case 4:
++        pack(std::integral_constant<int, 4>());
++        break;
++    case 6:
++        pack(std::integral_constant<int, 6>());
++        break;
++    default:
++        pack(ofdm.n_bpsc);
++        break;
+     }
+ }
+ 
+@@ -272,8 +331,9 @@ void generate_bits(const char* psdu, char* data_bits, frame_param& frame)
+     data_bits += 16;
+ 
+     for (int i = 0; i < frame.psdu_size; i++) {
++        const unsigned char c = psdu[i];
+         for (int b = 0; b < 8; b++) {
+-            data_bits[i * 8 + b] = !!(psdu[i] & (1 << b));
++            data_bits[i * 8 + b] = (c >> b) & 1;
+         }
+     }
+ }
 diff --git a/lib/viterbi_decoder/base.cc b/lib/viterbi_decoder/base.cc
 index ff38311..2b2362d 100644
 --- a/lib/viterbi_decoder/base.cc
@@ -2575,226 +2194,131 @@ index 808fbe2..2bd4bec 100644
      unsigned char viterbi_get_output_sse2(__m128i* mm0,
                                            __m128i* pp0,
                                            int ntraceback,
--- 
-2.43.0
-
-
-From d228aa559d95ec979158bf3bba0c3549c70df456 Mon Sep 17 00:00:00 2001
-From: Gabriel Lando <gabriellando@hotmail.com>
-Date: Tue, 1 Dec 2026 13:14:54 +0000
-Subject: [PATCH 9/9] sync_short_fused: optional power gate against steady
- tones
-
-The normalized lag-16 autocorrelation cannot tell a short preamble from a
-steady tone. Between frames, a transmitter's LO leakage that the
-receiver's DC correction does not remove is such a tone: with a
-two-radio transmitter and a one-radio receiver (leakage at +/-12
-subcarriers) the detector started 23 frames per real frame and cut most
-of them.
-
-power_gate > 0 also requires the 64-sample window power to be at least
-that many times the recent floor (lowest window power per 1024-sample
-block, over the last 64 blocks). Frames rise far above a tone that sits
-there all the time; detection is unchanged otherwise. Default 0 (off).
-
-Captures, frames decoded without -> with power_gate 4: two-radio TX to
-one-radio RX 767 -> 1695 of ~1700; one-radio TX to two-radio RX 1039 ->
-1388; unchanged on three captures without the problem (1657, 1618, 3029).
----
- grc/ieee802_11_sync_short_fused.block.yml  |  7 ++-
- include/ieee802_11/sync_short_fused.h      | 12 ++++-
- lib/sync_short_fused.cc                    | 51 +++++++++++++++++++---
- python/bindings/sync_short_fused_python.cc |  3 +-
- 4 files changed, 64 insertions(+), 9 deletions(-)
-
-diff --git a/grc/ieee802_11_sync_short_fused.block.yml b/grc/ieee802_11_sync_short_fused.block.yml
-index e1b5d67..114220b 100644
---- a/grc/ieee802_11_sync_short_fused.block.yml
-+++ b/grc/ieee802_11_sync_short_fused.block.yml
-@@ -23,6 +23,10 @@ parameters:
-     label: Min Plateau
-     dtype: int
-     default: '2'
-+-   id: power_gate
-+    label: Power Gate
-+    dtype: real
-+    default: '0'
+diff --git a/python/bindings/CMakeLists.txt b/python/bindings/CMakeLists.txt
+index 9d254e1..87ca5ba 100644
+--- a/python/bindings/CMakeLists.txt
++++ b/python/bindings/CMakeLists.txt
+@@ -41,6 +41,7 @@ list(APPEND ieee802_11_python_files
+     signal_field_python.cc
+     sync_long_python.cc
+     sync_short_python.cc
++    sync_short_fused_python.cc
+     append_crc32_python.cc python_bindings.cc)
  
- inputs:
- -   domain: stream
-@@ -36,9 +40,10 @@ outputs:
- asserts:
- - ${ threshold > 0 }
- - ${ min_plateau > 0 }
-+- ${ power_gate >= 0 }
- 
- templates:
-     imports: import ieee802_11
--    make: ieee802_11.sync_short_fused(${threshold}, ${min_plateau}, ${log}, ${debug})
-+    make: ieee802_11.sync_short_fused(${threshold}, ${min_plateau}, ${log}, ${debug}, ${power_gate})
- 
- file_format: 1
-diff --git a/include/ieee802_11/sync_short_fused.h b/include/ieee802_11/sync_short_fused.h
-index e655ab2..ab1a02c 100644
---- a/include/ieee802_11/sync_short_fused.h
-+++ b/include/ieee802_11/sync_short_fused.h
-@@ -31,6 +31,15 @@ namespace ieee802_11 {
-  * replacing the delay / conjugate / multiply / moving_average / complex_to_mag
-  * / complex_to_mag_squared / divide chain that feeds sync_short. Output and
-  * tags are the same as sync_short's.
+ GR_PYBIND_MAKE_OOT(ieee802_11 
+diff --git a/python/bindings/docstrings/sync_short_fused_pydoc_template.h b/python/bindings/docstrings/sync_short_fused_pydoc_template.h
+new file mode 100644
+index 0000000..ac19a5e
+--- /dev/null
++++ b/python/bindings/docstrings/sync_short_fused_pydoc_template.h
+@@ -0,0 +1,25 @@
++/*
++ * Copyright 2021 Free Software Foundation, Inc.
 + *
-+ * power_gate > 0 also requires the 64-sample power to be at least that many
-+ * times the recent floor (the lowest window power over the last ~65k
-+ * samples) for a detection. The normalized autocorrelation alone cannot
-+ * tell a preamble from a steady tone: between frames, a transmitter's LO
-+ * leakage that the receiver's DC correction does not remove (two radios on
-+ * one end of the link) makes it fire continuously and cut the frames. 0 (the
-+ * default) keeps sync_short's behaviour; 4 (6 dB) passes frames down to
-+ * about 0 dB SNR.
-  */
- class IEEE802_11_API sync_short_fused : virtual public block
- {
-@@ -39,7 +48,8 @@ public:
-     static sptr make(double threshold,
-                      unsigned int min_plateau,
-                      bool log = false,
--                     bool debug = false);
-+                     bool debug = false,
-+                     double power_gate = 0.0);
- };
- 
- } // namespace ieee802_11
-diff --git a/lib/sync_short_fused.cc b/lib/sync_short_fused.cc
-index 8bba188..756f19b 100644
---- a/lib/sync_short_fused.cc
-+++ b/lib/sync_short_fused.cc
-@@ -21,6 +21,7 @@
- 
- #include <algorithm>
- #include <iostream>
-+#include <limits>
- #include <vector>
- 
- using namespace gr::ieee802_11;
-@@ -43,7 +44,8 @@ public:
-     sync_short_fused_impl(double threshold,
-                           unsigned int min_plateau,
-                           bool log,
--                          bool debug)
-+                          bool debug,
-+                          double power_gate)
-         : block("sync_short_fused",
-                 gr::io_signature::make(1, 1, sizeof(gr_complex)),
-                 gr::io_signature::make(1, 1, sizeof(gr_complex))),
-@@ -56,7 +58,9 @@ public:
-           MIN_PLATEAU(min_plateau),
-           d_threshold(threshold),
-           d_threshold2(threshold * threshold),
--          d_buf(HIST, gr_complex(0, 0))
-+          d_gate(power_gate),
-+          d_buf(HIST, gr_complex(0, 0)),
-+          d_mins(FLOOR_BLOCKS, std::numeric_limits<double>::infinity())
-     {
- 
-         set_tag_propagation_policy(block::TPP_DONT);
-@@ -119,7 +123,8 @@ public:
-                 if (i) {
-                     advance(i);
-                 }
--                if (above_threshold()) {
-+                track_floor();
-+                if (above_threshold() && !gated()) {
-                     if (d_plateau < MIN_PLATEAU) {
-                         d_plateau++;
- 
-@@ -157,7 +162,8 @@ public:
-                 if (o) {
-                     advance(o);
-                 }
--                if (above_threshold()) {
-+                track_floor();
-+                if (above_threshold() && !gated()) {
-                     if (d_plateau < MIN_PLATEAU) {
-                         d_plateau++;
- 
-@@ -267,12 +273,44 @@ private:
-         return std::norm(d_acc) > d_threshold2 * d_pwr * d_pwr;
-     }
- 
-+    // Power floor for the gate: the lowest window power of each block of
-+    // FLOOR_BLOCK samples, the floor the lowest of the last FLOOR_BLOCKS.
-+    static constexpr int FLOOR_BLOCK = 1024;
-+    static constexpr int FLOOR_BLOCKS = 64;
++ * This file is part of GNU Radio
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ */
++#include "pydoc_macros.h"
++#define D(...) DOC(gr,ieee802_11, __VA_ARGS__ )
++/*
++  This file contains placeholders for docstrings for the Python bindings.
++  Do not edit! These were automatically extracted during the binding process
++  and will be overwritten during the build process
++ */
 +
-+    void track_floor()
-+    {
-+        if (d_gate <= 0) {
-+            return;
-+        }
-+        if (d_pwr < d_blk_min) {
-+            d_blk_min = d_pwr;
-+        }
-+        if (++d_blk_n == FLOOR_BLOCK) {
-+            d_mins[d_min_pos] = d_blk_min;
-+            d_min_pos = (d_min_pos + 1 == FLOOR_BLOCKS) ? 0 : d_min_pos + 1;
-+            d_floor = *std::min_element(d_mins.begin(), d_mins.end());
-+            d_blk_min = std::numeric_limits<double>::infinity();
-+            d_blk_n = 0;
-+        }
-+    }
 +
-+    // Below the gate: not a frame however high the autocorrelation (no
-+    // gating until the first block has set a floor).
-+    bool gated() const { return d_gate > 0 && d_pwr < d_gate * d_floor; }
 +
-     enum { SEARCH, COPY } d_state;
-     int d_copied;
-     int d_plateau;
-     float d_freq_offset;
-     const double d_threshold;
-     const double d_threshold2;
-+    const double d_gate;
-+    std::vector<double> d_mins;
-+    int d_min_pos = 0;
-+    int d_blk_n = 0;
-+    double d_blk_min = std::numeric_limits<double>::infinity();
-+    double d_floor = std::numeric_limits<double>::infinity();
-     const bool d_log;
-     const bool d_debug;
-     const unsigned int MIN_PLATEAU;
-@@ -290,8 +328,9 @@ private:
- };
++ static const char *__doc_gr_ieee802_11_sync_short_fused = R"doc()doc";
++
++
++ static const char *__doc_gr_ieee802_11_sync_short_fused_sync_short_fused = R"doc()doc";
++
++
++ static const char *__doc_gr_ieee802_11_sync_short_fused_make = R"doc()doc";
+diff --git a/python/bindings/python_bindings.cc b/python/bindings/python_bindings.cc
+index 56729b7..c0e122d 100644
+--- a/python/bindings/python_bindings.cc
++++ b/python/bindings/python_bindings.cc
+@@ -33,6 +33,7 @@ void bind_parse_mac(py::module& m);
+ void bind_signal_field(py::module& m);
+ void bind_sync_long(py::module& m);
+ void bind_sync_short(py::module& m);
++void bind_sync_short_fused(py::module& m);
+ void bind_append_crc32(py::module& m);
+ // ) END BINDING_FUNCTION_PROTOTYPES
  
- sync_short_fused::sptr
--sync_short_fused::make(double threshold, unsigned int min_plateau, bool log, bool debug)
-+sync_short_fused::make(
-+    double threshold, unsigned int min_plateau, bool log, bool debug, double power_gate)
- {
-     return gnuradio::get_initial_sptr(
--        new sync_short_fused_impl(threshold, min_plateau, log, debug));
-+        new sync_short_fused_impl(threshold, min_plateau, log, debug, power_gate));
+@@ -75,6 +76,7 @@ PYBIND11_MODULE(ieee802_11_python, m)
+     bind_signal_field(m);
+     bind_sync_long(m);
+     bind_sync_short(m);
++    bind_sync_short_fused(m);
+     bind_append_crc32(m);
+     // ) END BINDING_FUNCTION_CALLS
  }
 diff --git a/python/bindings/sync_short_fused_python.cc b/python/bindings/sync_short_fused_python.cc
-index 3e3f005..fa21655 100644
---- a/python/bindings/sync_short_fused_python.cc
+new file mode 100644
+index 0000000..7c61393
+--- /dev/null
 +++ b/python/bindings/sync_short_fused_python.cc
-@@ -14,7 +14,7 @@
- /* BINDTOOL_GEN_AUTOMATIC(0)                                                       */
- /* BINDTOOL_USE_PYGCCXML(0)                                                        */
- /* BINDTOOL_HEADER_FILE(sync_short_fused.h)                                        */
--/* BINDTOOL_HEADER_FILE_HASH(905af1bd99ce6aee97285e63de6d0dd8)                     */
+@@ -0,0 +1,56 @@
++/*
++ * Copyright 2021 Free Software Foundation, Inc.
++ *
++ * This file is part of GNU Radio
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ */
++
++/***********************************************************************************/
++/* This file is automatically generated using bindtool and can be manually edited  */
++/* The following lines can be configured to regenerate this file during cmake      */
++/* If manual edits are made, the following tags should be modified accordingly.    */
++/* BINDTOOL_GEN_AUTOMATIC(0)                                                       */
++/* BINDTOOL_USE_PYGCCXML(0)                                                        */
++/* BINDTOOL_HEADER_FILE(sync_short_fused.h)                                        */
 +/* BINDTOOL_HEADER_FILE_HASH(10fffed2b5495c815ab090a6e9b2b31e)                     */
- /***********************************************************************************/
- 
- #include <pybind11/complex.h>
-@@ -41,6 +41,7 @@ void bind_sync_short_fused(py::module& m)
-            py::arg("min_plateau"),
-            py::arg("log") = false,
-            py::arg("debug") = false,
++/***********************************************************************************/
++
++#include <pybind11/complex.h>
++#include <pybind11/pybind11.h>
++#include <pybind11/stl.h>
++
++namespace py = pybind11;
++
++#include <ieee802_11/sync_short_fused.h>
++// pydoc.h is automatically generated in the build directory
++#include <sync_short_fused_pydoc.h>
++
++void bind_sync_short_fused(py::module& m)
++{
++
++    using sync_short_fused    = ::gr::ieee802_11::sync_short_fused;
++
++
++    py::class_<sync_short_fused, gr::block, gr::basic_block,
++        std::shared_ptr<sync_short_fused>>(m, "sync_short_fused", D(sync_short_fused))
++
++        .def(py::init(&sync_short_fused::make),
++           py::arg("threshold"),
++           py::arg("min_plateau"),
++           py::arg("log") = false,
++           py::arg("debug") = false,
 +           py::arg("power_gate") = 0.0,
-            D(sync_short_fused,make)
-         )
-         
++           D(sync_short_fused,make)
++        )
++
++
++
++
++        ;
++
++
++
++
++}
 -- 
 2.43.0
 
