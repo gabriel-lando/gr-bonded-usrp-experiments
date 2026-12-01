@@ -62,10 +62,15 @@ bench/replay_probe.sh /tmp/rec40 40e6 /tmp/replay40.log --freq 2.484e9
 
 ## gr-ieee802-11 patch
 
-`gr-ieee802-11-perf.patch` holds the two gr-ieee802-11 performance commits
-described below, as one `git am` series meant for a fork and an upstream PR:
-the phasor frequency correction, and `sync_short_fused`, the fused
-Schmidl-Cox front-end that decoding at 80 MHz needs. It applies to
+`gr-ieee802-11-perf.patch` holds the gr-ieee802-11 performance commits, as
+one `git am` series meant for a fork and an upstream PR (nine commits):
+the phasor frequency correction; `sync_short_fused`, the fused Schmidl-Cox
+front-end that decoding at 80 MHz needs, and its block-wise buffering;
+decoding frames in parallel in `decode_mac`; frame_equalizer and sync_long
+per-symbol overheads (twice); the mapper's bit-level TX steps; and the
+Viterbi decoder (AVX2 butterfly, chosen at run time); and an optional power
+gate in `sync_short_fused` against steady tones. Every change but the gate
+(off by default) keeps the decoded or transmitted bits identical. It applies to
 gr-ieee802-11 `maint-3.10` (ad0598e). To build it into a separate prefix,
 leaving the system install alone:
 
@@ -145,3 +150,20 @@ fused): 5 % duty 70.2 / 89.7 / 193.8 MS/s, 30 % duty 30.5 / 76.4 / 108.0 MS/s,
 identical frame counts.
 
 Live results of reconstruction and PHY together are in `../docs/LAB_NOTES.md`.
+
+## TX chain and PHY speed on a recording (2026-11-17)
+
+```bash
+(source use_perf_build.sh; ./tx_speed.py --stage split --rate 80e6)   # TX frames/s, no radios
+(source use_perf_build.sh; ./phy_speed.py capture.fc32 --rate 20e6 --frontend fused --src-buffer 262144)
+```
+
+`tx_speed.py` posts N PDUs into the MAC and times the chain into null sinks:
+`phy` (mac, mapper, OFDM), `gap` (+ FrameGap), `split` (+ ofdm_splitter, the
+2-radio TX). A full 80 MHz channel of 1500-byte 64-QAM 3/4 frames needs
+14.2k frames/s; stock 10.7k, patched 24.5k (phy), 20.5k (split).
+`phy_speed.py --src-buffer 262144` gives the source a radio source's buffer
+size, which is what exposed `sync_short_fused`'s recomputation (11.6 MS/s
+before the fix, 78 after). With 4 decoding threads the patched PHY now
+decodes a saturated 64-QAM capture at ~97 MS/s.
+

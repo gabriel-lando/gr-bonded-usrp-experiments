@@ -1,4 +1,4 @@
-# Lab notes — bonded B210 TX/RX (history up to 2026-11-05)
+# Lab notes — bonded B210 TX/RX (history up to 2026-12-01)
 
 > This is the engineering log that used to be `gr-bonded-usrp/AGENTS.md`,
 > moved here on 2026-11-05 when that repo's docs were reduced to what the
@@ -1523,3 +1523,107 @@ clock phase (the RX pair's delay was 6 ns in one session, 12 ns in
 another), and ambient 802.11 on channels 11–13 inside the 80 MHz span. Once
 a TX process hung in UHD's device open (killed after 10 min), and a receiver
 then found its radio busy; both radios answered again afterwards.
+
+## 19. 2026-11-06 to 11-17: UDP throughput over a TUN link (branch gl/throughput)
+
+Goal: goodput of a real IP link, one radio per end against two, and whether
+the bonding gives more traffic than one radio can carry. Method and the
+reference table: `EXPERIMENTS.md` §9. Headline (64-QAM 3/4, 1500-byte
+packets): one radio peaks at 92.5 Mb/s at 45 MHz (50 MHz does not run on
+this host); two radios per end carry 118–125 Mb/s at 60 MHz and 119–124 at
+80 MHz, about 30 % more.
+
+**What limited each step, in the order found.**
+
+1. *The gr-ieee802-11 receiver needs a gap between frames.* `sync_long`
+   delays its input by 320 samples and restarts on the next detection, so a
+   frame followed within ~320 samples is cut. The TX inserts 680 idle
+   samples after each frame (`FrameGap`; DIFS at 20 MHz).
+2. *Stock decode_mac decodes ~41 Mb/s whatever the bandwidth* (one Viterbi
+   thread). Patch: frames decoded in a thread pool, published in order.
+   Then frame_equalizer and sync_long per-symbol overheads (patch commits
+   3–4), and later the Viterbi decoder itself (AVX2 butterfly, vectorized
+   best-state search: 78 -> 97.5 MS/s with 4 threads on a saturated
+   20 MS/s capture, output bit-identical over 19200 test frames).
+3. *GNU Radio 3.10's carrier allocator zeroes its whole output space per
+   frame*; wifi_phy_hier sizes it at max_symbols × 384 vectors: ~800
+   frames/s. Fixed in our flowgraph with a 1024-vector buffer.
+4. *Bonded TX underran every few seconds under load.* The scheduler waited
+   2 ms after any data before zero-filling (so a frame split over `work()`
+   calls is not cut); with frames closer than that it never sent zeros, the
+   feeds drained, both radios re-synced. `ofdm_splitter` now tags burst
+   starts/ends (`tx_sob` / `tx_eob`) and the wait only follows data that may
+   stop inside a frame: 0 re-syncs.
+5. *TX chain rate for 80 MHz* (14.2k frames/s needed): the mapper's bit-level
+   steps (10.7k -> 24.5k frames/s, bit-identical), then `ofdm_splitter`
+   growing its output with `vector::resize(n, value)` (6 ns per sample in
+   GCC 13; 12.7k -> 20.5k frames/s with memset).
+6. *`sync_short_fused` recomputed its whole input at every frame start*: with
+   a radio source's 262144-sample buffer, 11.6 MS/s. Block-wise, 78 MS/s.
+7. *Receiver CPU at 80 MHz on Machine 2* (no rtprio there): ~16 % idle of 16
+   threads, 2–5 % of the radio samples dropped in `bonded_source`. The
+   per-frame Python counter (a third of a core) is now optional
+   (`--no-rx-count`). Still the limit there; Machine 1 receiving at 80 MHz
+   drops almost nothing and is limited by 64-QAM SNR instead.
+
+**The radios after the Machine 2 USB failure (2026-11-17).** Machine 2's
+B210s stopped enumerating (`device descriptor read/64, error -110` on every
+port, a reboot did not help) until they were unplugged and replugged. After
+that 30DBC3D received ~15 dB more than 30B56D6 at the same gain and clipped
+25 % of its samples, which made sessions all-or-nothing (0 % or ~90 %, with
+more overflows in the bad ones). `bonded_source` got a per-radio gain plan
+(`gain_plan_csv`; 22 dB for 30DBC3D, 35 dB for 30B56D6). The levels per half
+also showed the geometry crossed: each RX radio heard the TX radio of the
+*other* half of the channel 6–13 dB better than its own. Swapping the RX
+roles (`RX_A=30DBC3D RX_B=30B56D6`) took 2 + 2 at 60 MHz from ~50 % loss to
+118 Mb/s at 0.7 %. Lesson: with separate antennas, check each radio's level
+and which TX radio it hears best before blaming the bonding.
+
+**Open: one bonded end and one single-radio end lose ~50 % of the frames.**
+1 + 1 and 2 + 2 are fine at 40 MHz (3 % and 1–6 % loss); 2 TX -> 1 RX and
+1 TX -> 2 RX lose 45–75 %. On a capture of the 2 -> 1 case the frames are
+clean (EVM no worse than 1 -> 1), but gr-ieee802-11 starts 23 frames per
+real frame: between frames the two TX radios' LO leakage (±7.5 MHz at
+40 MHz, ~30 dB above the noise there, −50 dB under the frames) is a pair of
+tones, and an autocorrelation detector sees a tone as a preamble (at ±12
+subcarriers even with the preamble's phase). In 2 + 2 the receivers' LOs
+are at the same frequencies and their DC correction removes the tones; in
+1 + 1 the TX leakage lands on the receiver's DC. For 1 TX -> 2 RX the
+single transmitter's leakage lands on the reconstructed channel's centre,
+offset by the transmitters' frequency error (its own clock, a few kHz).
+`overlap_reconstructor` got an optional DC removal (`dc_time_constant`;
+`--rx-dc-tau`, default 1 ms in `wifi_tun_link.py`), which removes exact-DC
+leakage but not that offset tone: 1 -> 2 stayed at ~40 % loss. What would
+fix it: a detector that also requires the signal power to rise above the
+recent floor (a gr-ieee802-11 change), or TX leakage cancellation.
+
+**Tools added:** `udp_load.py`, `tun_ctl.sh`, `wifi_tun_link.py`,
+`throughput_test.sh`, `bench/phy_speed.py` (`--src-buffer`),
+`bench/tx_speed.py` (TX chain frames/s per stage; it raises GNU Radio's
+message queue limit, which otherwise drops PDUs beyond 8192).
+
+**2026-12-01 follow-up.**
+
+- *Power gate in `sync_short_fused`* (patch commit "optional power gate
+  against steady tones"): a detection also needs the 64-sample window power
+  at least `power_gate` times the recent floor (lowest window power per
+  1024-sample block, last 64 blocks). On the captures: 2 TX -> 1 RX 767 ->
+  1695 of ~1700 frames decoded, 1 TX -> 2 RX 1039 -> 1388, three captures
+  without the problem unchanged. Live at 40 MHz: 2 -> 1 from ~50 % loss to
+  0.3 %; 2 + 2 and 1 + 1 unaffected. `wifi_tun_link.py` uses 4 (6 dB).
+- *1 TX -> 2 RX is only partly better* (25–80 % loss, varying by session):
+  detection is clean now (1708 starts, 1702 SIGNAL fields for ~1700
+  frames), the rest is SNR: one of the two receivers hears the single
+  transmitter through the weak path (EVM −19 to −20 dB over its whole
+  half). More gain on either end did not settle it. Not pursued further.
+- *80 MHz*: with the faster Viterbi decoder, Machine 2 receiving drops far
+  fewer blocks but still processes only ~120 Mb/s of frames in real time
+  (packets arrive spread over 19 s for 15 s of sending); `BONDED_THREADS=3`
+  is within the noise of 4. Machine 1 receiving is limited by SNR, and TX
+  amplitude 0.4 instead of 0.3 took it from 123.8 to 129.9 Mb/s (0.25:
+  92.8; 0.45: 129.6), now the script's default above 60 MHz.
+- *64-QAM 2/3 decodes nothing*, with the stock gr-ieee802-11 too: an
+  upstream problem, not ours.
+- `demo_throughput.sh`: 1 radio at 45 MHz vs 2 radios at 60 MHz (and 80
+  with `WITH_80=1`) with a summary; first run 90.6 vs 120.9 Mb/s (+34 %).
+

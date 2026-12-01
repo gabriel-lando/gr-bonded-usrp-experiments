@@ -271,9 +271,93 @@ subcarrier, `--min-len 0.02e-3` at 60 MHz). It must also be copied to
   in `BONDED_RX_PROFILE=1`:** the stock gr-ieee802-11 PHY cannot keep up;
   load the patched build (`source bench/use_perf_build.sh`, see the
   receiver's `phy_frontend=` line).
+- **A bonded receiver decodes little although each radio alone is fine:**
+  compare the radios' levels (record each with `rx_samples_to_file` at its
+  bonded centre while the transmitter runs). Each radio has its own antenna,
+  so the two can differ by 15 dB at the same gain; a clipping radio ruins
+  its half of the channel. Set per-radio gains with `--rx-gain-plan A,B`
+  (`RX_GAIN_PLAN`). If each RX radio hears the *other* half's TX radio
+  better, swap the RX serials (`RX_A` / `RX_B`).
+- **One end bonded and the other with one radio loses ~50 % of the frames
+  (both ends bonded, or both single, are fine):** transmitter LO leakage
+  between frames false-triggers gr-ieee802-11's preamble detector
+  (`LAB_NOTES.md` §19). The patched `sync_short_fused` has a power gate
+  for it (`--sync-power-gate`, on by default in `wifi_tun_link.py`): 2 TX
+  -> 1 RX now loses 0.3 %. 1 TX -> 2 RX still varies (25–80 % loss here),
+  because one of the two receivers hears the single transmitter weakly.
+- **64-QAM 2/3 (`--encoding 6` / `ENC=6`) decodes nothing**, with the stock
+  gr-ieee802-11 as well: a problem upstream; use 64-QAM 3/4.
 - **A radio is not found (`No devices found for serial …`):** another
   process still holds it, typically a transmitter or receiver left over from
   an interrupted run (`pgrep -a python3` on both machines).
 - **`pthread_setschedparam` warnings** mean UHD could not raise thread priority
   without privileges. They are harmless at these rates.
 - History, measurements and the bugs found along the way: `LAB_NOTES.md`.
+
+## 9. Throughput over a TUN link (UDP goodput)
+
+For a live comparison, `./demo_throughput.sh` runs one radio per end at
+45 MHz and two radios per end at 60 MHz (`WITH_80=1` adds 80 MHz,
+`DIRECTION=rev` the other way) and prints a summary with the gain over one
+radio, in under two minutes.
+
+IP packets cross the 802.11 link: a TUN interface on each machine
+(10.80.11.1 on Machine 1, 10.80.11.2 on Machine 2), `wifi_tun_link.py` as TX
+on one end and RX on the other, `udp_load.py` offering a UDP load and
+counting what arrives. `throughput_test.sh` runs both ends and a list of
+loads and prints one line per load:
+
+```bash
+# 1 + 1 radios, 45 MHz (the single-radio limit here)
+RADIOS=1 RATE=45e6 LOADS="100" DUR=15 ./throughput_test.sh
+# 2 + 2 radios, 60 MHz (Machine 2's RX order and gains are the defaults)
+RADIOS=2 RATE=60e6 LOADS="100 140" ./throughput_test.sh
+# 80 MHz: drop the per-frame Python counter on the receiver
+RX_COUNT=0 RADIOS=2 RATE=80e6 LOADS="120 160 200" ./throughput_test.sh
+# Machine 2 transmits, Machine 1 receives
+DIRECTION=rev RADIOS=2 RATE=60e6 LOADS="140" ./throughput_test.sh
+```
+
+The script header lists every knob (`TX_RADIOS` / `RX_RADIOS` for one bonded
+end, `PERF=0` for the stock gr-ieee802-11 on both ends, `RX_ENV`,
+`RX_EXTRA="--rx-capture FILE --rx-capture-skip S"`, …). `tun_ctl.sh` only
+creates and removes `wtun0` (it backs out if the default route changes), and
+the TUN is removed when a run ends. A load above the link's capacity queues
+up in the flowgraph and is delivered after the sender stops, so the goodput
+at saturation is the capacity; below capacity `loss` is the decode loss.
+Logs go to `tput_logs/<TAG>/`. TX gain defaults to 0.8 up to 20 MHz and 0.9
+above, TX amplitude to 0.3 and 0.4 above 60 MHz; a 2-radio receiver on
+Machine 2 defaults to `RX_A=30DBC3D RX_B=30B56D6 RX_GAIN_PLAN=22,35`.
+
+Capacity of a channel full of 1500-byte 64-QAM 3/4 frames (57 symbols plus
+preamble, 680 idle samples between frames): 41.7 Mb/s per 20 MHz, so 93.8 at
+45 MHz, 125 at 60 MHz and 167 at 80 MHz.
+
+### Reference results (2026-11-17, updated 2026-12-01)
+
+64-QAM 3/4, 1472-byte UDP payloads, patched gr-ieee802-11 unless noted.
+
+| setup | direction | goodput (Mb/s) | packet loss (offered Mb/s) |
+|---|---|---|---|
+| 1 + 1, 20 MHz | M1 → M2 | 40.2 (stock PHY 38.6) | 3.8 % (45) |
+| 1 + 1, 40 MHz | M1 → M2 | 82.75 (stock PHY ~40: one decoding thread) | 0.8 % (100) |
+| 1 + 1, 45 MHz | M1 → M2 | 92.5 (TX gain 0.9; 47 at 0.8) | 1.5 % (100) |
+| 1 + 1, 45 MHz | M2 → M1 | 90.3 | 3.9 % (100) |
+| 1 + 1, 50 MHz | M1 → M2 | fails (host / UHD) | |
+| 2 + 2, 40 MHz | M1 → M2 | 82.3 | 1.4 % (100) |
+| 2 + 2, 60 MHz | M1 → M2 | **118–121** (stock PHY 21: the receiver falls behind) | 0.0–0.7 % (140) |
+| 2 + 2, 60 MHz | M2 → M1 | **124.9** | 0.3 % (140), 0.8 % (100) |
+| 2 + 2, 80 MHz | M1 → M2 | **119–121** (receiver CPU-bound) | 4–9 % (160), 0.0 % (120) |
+| 2 + 2, 80 MHz | M2 → M1 | **129.9** (TX amplitude 0.4; 123.8 at 0.3) | 2.9 % (180) |
+| 2 TX → 1 RX, 40 MHz | M1 → M2 | 69.8 (power gate; ~33 without) | 0.3 % (70) |
+| 1 TX → 2 RX, 40 MHz | M1 → M2 | 13–51 (varies per session) | 27–80 % (70) |
+
+Offered above capacity, the excess waits in the flowgraph and arrives after
+the sender stops, so the loss there is still real packet loss.
+
+Machine 2 receiving at 80 MHz is short of CPU (blocks dropped in
+`bonded_source`, `stepped over … gap(s)` in the log); Machine 1 receiving
+drops almost nothing, and there the loss is 64-QAM at its SNR limit. The
+2 + 2 lines use `RX_A=30DBC3D RX_B=30B56D6 RX_GAIN_PLAN=22,35` for Machine 2
+(see §8 and `LAB_NOTES.md` §19).
+

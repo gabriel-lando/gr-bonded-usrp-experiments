@@ -5,6 +5,7 @@ __pycache__/
 
 # Run artifacts: experiment logs, IQ captures and recordings, test vectors
 e2e_logs/
+tput_logs/
 *.log
 *.fc32
 *.cfile
