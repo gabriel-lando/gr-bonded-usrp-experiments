@@ -8,6 +8,8 @@ repository is about using them on real radios and measuring the result.
 
 ## Documentation
 
+- **[docs/RESULTS.md](docs/RESULTS.md)**: the latest results, one radio vs
+  two bonded radios per end, with the exact versions tested (v0.1.0).
 - **[docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)**: setup, and how to run every
   experiment (bonded TX, bonded RX, both, offline record and replay), with
   reference results and troubleshooting.
@@ -23,6 +25,11 @@ repository is about using them on real radios and measuring the result.
 | `wifi_bonded_rx.py` | bonded RX (two radios → one channel) + 802.11 receiver; live, record or replay |
 | `wifi_bonded_tx.py` | 802.11 transmitter + bonded TX (one channel → two radios) |
 | `wifi_trx.py` | single-radio 802.11 TX or RX (baseline and reference receiver) |
+| `wifi_tun_link.py` | one direction of an 802.11 link between two TUN interfaces, with 1 or 2 radios per end, so real IP traffic crosses it |
+| `throughput_test.sh` | UDP goodput over that link: starts both machines, offers each load in turn, prints goodput and loss per load |
+| `demo_throughput.sh` | demo: 1 radio per end at 60 MHz against 2 radios per end at 80 MHz (optionally also 60 and 88), with a side-by-side summary |
+| `udp_load.py` | one-way UDP load generator (`send`) and counter (`recv`); the link has no return path, so iperf3 cannot be used |
+| `tun_ctl.sh` | creates or removes the TUN interface of those tests, touching no other interface or route |
 | `packet_rate_counter.py` | counts this testbed's frames in a receiver's output, packets/minute |
 | `tx_bonding_e2e.sh` | two-machine run: TX here, RX on Machine 2 over ssh; prints sent vs decoded |
 | `tx_bonding_e2e_reverse.sh` | the same with the TX on Machine 2 and the bonded RX here |

@@ -1,4 +1,4 @@
-From cd479c631015fc8193d79336a50d8fc5d933d841 Mon Sep 17 00:00:00 2001
+From 31ee9d7c42fa6e4f6125d6d4f4f238d87ccf2b94 Mon Sep 17 00:00:00 2001
 From: Gabriel Lando <gabriellando@hotmail.com>
 Date: Tue, 1 Dec 2026 16:34:44 +0000
 Subject: [PATCH] Receive and transmit at up to 80 MHz in real time
@@ -23,7 +23,11 @@ RX
   (equalizer/decide.h), plain complex products, phasor recurrence.
 - decode_mac: frames decode in parallel on IEEE80211_DECODE_THREADS
   worker threads (default 4; 1 = in the block's thread, as before),
-  published in frame order.
+  published in frame order. The count of copied symbols now starts at
+  "nothing to copy" and an oversized frame's symbols are skipped: both
+  were left uninitialised or stale before, which went unnoticed while the
+  block was large enough to land in zeroed memory, and wrote out of
+  bounds once the decoding buffers moved out of it.
 - viterbi_decoder (x86): AVX2 butterfly, vectorised best-state search,
   no modulo in the inner loops.
 
@@ -43,7 +47,7 @@ Other
  lib/CMakeLists.txt                            |   1 +
  lib/constellations_impl.cc                    |  30 +-
  lib/constellations_impl.h                     |  44 +++
- lib/decode_mac.cc                             | 239 ++++++++++---
+ lib/decode_mac.cc                             | 243 ++++++++++---
  lib/equalizer/base.h                          |  11 +-
  lib/equalizer/comb.cc                         |   2 +-
  lib/equalizer/comb.h                          |   2 +-
@@ -67,7 +71,7 @@ Other
  .../sync_short_fused_pydoc_template.h         |  25 ++
  python/bindings/python_bindings.cc            |   2 +
  python/bindings/sync_short_fused_python.cc    |  56 +++
- 31 files changed, 1285 insertions(+), 207 deletions(-)
+ 31 files changed, 1289 insertions(+), 207 deletions(-)
  create mode 100644 grc/ieee802_11_sync_short_fused.block.yml
  create mode 100644 include/ieee802_11/sync_short_fused.h
  create mode 100644 lib/equalizer/decide.h
@@ -372,7 +376,7 @@ index 73dee54..97a6631 100644
  
  
 diff --git a/lib/decode_mac.cc b/lib/decode_mac.cc
-index a9da87f..539e581 100644
+index a9da87f..f97a788 100644
 --- a/lib/decode_mac.cc
 +++ b/lib/decode_mac.cc
 @@ -21,12 +21,53 @@
@@ -429,7 +433,7 @@ index a9da87f..539e581 100644
  class decode_mac_impl : public decode_mac
  {
  
-@@ -39,11 +80,37 @@ public:
+@@ -39,9 +80,37 @@ public:
            d_debug(debug),
            d_ofdm(BPSK_1_2),
            d_frame(d_ofdm, 0),
@@ -439,8 +443,10 @@ index a9da87f..539e581 100644
 +          d_ctx(std::make_unique<decode_ctx>())
      {
          message_port_register_out(pmt::mp("out"));
-     }
- 
++        // Nothing to copy until the first frame's start tag.
++        copied = d_frame.n_sym;
++    }
++
 +    ~decode_mac_impl() override { stop_workers(); }
 +
 +    bool start() override
@@ -463,12 +469,19 @@ index a9da87f..539e581 100644
 +    {
 +        stop_workers();
 +        return block::stop();
-+    }
-+
+     }
+ 
      int general_work(int noutput_items,
-                      gr_vector_int& ninput_items,
-                      gr_vector_const_void_star& input_items,
-@@ -107,7 +174,7 @@ public:
+@@ -96,6 +165,8 @@ public:
+                 } else {
+                     dout << "Dropping frame which is too large (symbols or bits)"
+                          << std::endl;
++                    // Skip its symbols until the next frame's start tag.
++                    copied = d_frame.n_sym;
+                 }
+             }
+ 
+@@ -107,7 +178,7 @@ public:
  
                  if (copied == d_frame.n_sym) {
                      dout << "received complete frame - decoding" << std::endl;
@@ -477,7 +490,7 @@ index a9da87f..539e581 100644
                      in += 48;
                      i++;
                      d_frame_complete = true;
-@@ -124,48 +191,127 @@ public:
+@@ -124,48 +195,127 @@ public:
          return 0;
      }
  
@@ -625,7 +638,7 @@ index a9da87f..539e581 100644
  
          for (int j = 0; j < n_cbps; j++) {
              first[j] = s * (j / s) + ((j + int(floor(16.0 * j / n_cbps))) % s);
-@@ -175,56 +321,55 @@ public:
+@@ -175,56 +325,55 @@ public:
              second[i] = 16 * i - (n_cbps - 1) * int(floor(16.0 * i / n_cbps));
          }
  
@@ -697,7 +710,7 @@ index a9da87f..539e581 100644
              } else {
                  dout << ".";
              }
-@@ -232,7 +377,6 @@ public:
+@@ -232,7 +381,6 @@ public:
          dout << std::endl;
      }
  
@@ -705,7 +718,7 @@ index a9da87f..539e581 100644
      bool d_debug;
      bool d_log;
  
-@@ -241,15 +385,22 @@ private:
+@@ -241,15 +389,22 @@ private:
      frame_param d_frame;
      ofdm_param d_ofdm;
  

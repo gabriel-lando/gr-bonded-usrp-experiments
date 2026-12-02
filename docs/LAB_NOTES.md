@@ -1663,3 +1663,26 @@ it); decoded frames match the eleven-commit build on the offline vectors
 (64-QAM 3/4 with 50 kHz CFO; BPSK at 6 dB SNR with 100 kHz CFO), with and
 without `sync_long`'s own delay line.
 
+
+**2026-12-01 evening: v0.1.0 campaign, and one radio was never 45 MHz-bound.**
+Three full campaigns (results in `docs/RESULTS.md`):
+
+- A bonded receiver crashed about one start in eight, right after an early
+  overflow. The core dump (`RX_ENV="CORE=1; ulimit -c unlimited"` on the
+  receiver; apport writes it to `/var/lib/apport/coredump/`) pointed at
+  `decode_mac`: its count of copied symbols was never initialised, and an
+  oversized frame's symbols were appended to the previous frame. Upstream
+  has the same code; it went unnoticed while the block's large buffers made
+  it land in zeroed memory. Fixed in the patch.
+- One B210 carries a full channel up to its 61.44 MS/s (127.6 Mb/s of
+  128.3) once the receiver is chosen well: the one-radio tests had used
+  Machine 2's 30B56D6, ~13 dB weaker than 30DBC3D, and a TX amplitude of
+  0.4 tuned for two radios, which distorts with one. 56 MHz is the B210's
+  analog filter; an 802.11 channel at R MS/s occupies 53/64 R, 50.9 MHz at
+  61.44 MS/s. `throughput_test.sh` now defaults to the best one-radio
+  receiver and gain per direction and to 0.4 only for two TX radios.
+- Bonding past one radio: 80 MHz 135 (M1 -> M2) and 145 Mb/s (M2 -> M1),
+  +6 % and +17 % over the best single radio. 88 MHz works only with
+  Machine 1 receiving (144); 96 MHz runs out of CPU on both ends (TX
+  underruns in the thousands). Offline headroom at 96 MHz: reconstructor
+  1.5x, two-radio TX chain 1.2x.

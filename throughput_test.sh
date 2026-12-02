@@ -16,7 +16,8 @@
 # Env knobs (defaults in brackets):
 #   RADIOS [1]  (TX_RADIOS / RX_RADIOS [RADIOS] set one end only)  RATE [20e6]  ENC [7]  LOADS ["10 20 30"] (Mb/s)  DUR [10] (s per load)
 #   SIZE [1472] (UDP payload; 1472 = 1500 B IP packets, the 802.11 PHY limit)
-#   TX_GAIN [0.8 up to 20 MHz, 0.9 above]  TX_AMP [0.3; 0.4 above 60 MHz]  RX_GAIN_DB [35]  FREQ [2.484e9]
+#   TX_GAIN [0.8 up to 20 MHz, 0.9 above]  TX_AMP [0.3; 0.4 for 2 TX radios above 60 MHz]  RX_GAIN_DB [35; 22 for Machine 2's
+#             strong radio as a 1-radio receiver]  FREQ [2.484e9]
 #   RX_GAIN_PLAN="A,B"  per-radio RX gain (dB) of a 2-radio receiver (overrides RX_GAIN_DB;
 #             default 22,35 for Machine 2's pair, empty = RX_GAIN_DB for both)
 #   TX_A TX_B RX_A RX_B  radio serials (A = lower half / the one radio); defaults per DIRECTION
@@ -36,7 +37,9 @@ RADIOS=${RADIOS:-1}; TX_RADIOS=${TX_RADIOS:-$RADIOS}; RX_RADIOS=${RX_RADIOS:-$RA
 DUR=${DUR:-10}; SIZE=${SIZE:-1472}; FREQ=${FREQ:-2.484e9}
 # The same TX power spread over a wider channel: one gain step more above
 # 20 MHz (at 45 MHz, 0.8 halves the goodput of one radio).
-TX_GAIN=${TX_GAIN:-$(awk -v r="$RATE" 'BEGIN { print (r > 20e6) ? 0.9 : 0.8 }')}; TX_AMP=${TX_AMP:-$(awk -v r="$RATE" 'BEGIN { print (r > 60e6) ? 0.4 : 0.3 }')}; RX_GAIN_DB=${RX_GAIN_DB:-35}
+TX_GAIN=${TX_GAIN:-$(awk -v r="$RATE" 'BEGIN { print (r > 20e6) ? 0.9 : 0.8 }')}; # Two radios above 60 MHz each carry half the band and take 0.4; one radio
+# distorts at 0.4 (60 MHz: 112 vs 125 Mb/s at 0.3).
+TX_AMP=${TX_AMP:-$(awk -v r="$RATE" -v n="$TX_RADIOS" 'BEGIN { print (n == 2 && r > 60e6) ? 0.4 : 0.3 }')}
 PERF=${PERF:-1}; DIRECTION=${DIRECTION:-fwd}; DSP_NICE=${DSP_NICE:-5}
 REMOTE=${REMOTE:-rysen-s2c2-02}
 REMOTE_DIR=${REMOTE_DIR:-\~/bonded-uhd/gr-bonded-usrp-experiments}
@@ -57,12 +60,23 @@ if [ "$DIRECTION" = fwd ]; then
         # of the half it takes in this order (LAB_NOTES §19).
         RX_A=${RX_A:-30DBC3D}; RX_B=${RX_B:-30B56D6}; RX_GAIN_PLAN=${RX_GAIN_PLAN-22,35}
     else
-        RX_A=${RX_A:-30B56D6}; RX_B=${RX_B:-30DBC3D}
+        # One radio: the strong one, at the gain it gets in the pair (at 35 dB
+        # it saturates and decodes nothing; 30B56D6 at 35 dB falls short of
+        # the channel above 50 MHz; docs/RESULTS.md).
+        RX_A=${RX_A:-30DBC3D}; RX_B=${RX_B:-30B56D6}; RX_GAIN_DB=${RX_GAIN_DB:-22}
     fi
 else
     TX_HOST=$REMOTE; RX_HOST=local; RX_IP=$M1_IP
-    TX_A=${TX_A:-30B56D6}; TX_B=${TX_B:-30DBC3D}; RX_A=${RX_A:-30DBC3C}; RX_B=${RX_B:-30EDB63}
+    TX_A=${TX_A:-30B56D6}; TX_B=${TX_B:-30DBC3D}
+    if [ "$RX_RADIOS" = 2 ]; then
+        RX_A=${RX_A:-30DBC3C}; RX_B=${RX_B:-30EDB63}
+    else
+        # One radio: 30EDB63 gets more of Machine 2's transmitter than 30DBC3C
+        # (120 vs 115 Mb/s at 60 MHz; docs/RESULTS.md).
+        RX_A=${RX_A:-30EDB63}; RX_B=${RX_B:-30DBC3C}
+    fi
 fi
+RX_GAIN_DB=${RX_GAIN_DB:-35}
 
 # Run a command on a host ("local" or an ssh host), in this repo with the venv.
 on() {

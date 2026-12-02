@@ -297,9 +297,9 @@ subcarrier, `--min-len 0.02e-3` at 60 MHz). It must also be copied to
 ## 9. Throughput over a TUN link (UDP goodput)
 
 For a live comparison, `./demo_throughput.sh` runs one radio per end at
-45 MHz and two radios per end at 60 MHz (`WITH_80=1` adds 80 MHz,
-`DIRECTION=rev` the other way) and prints a summary with the gain over one
-radio, in under two minutes.
+60 MHz and two radios per end at 80 MHz (`WITH_60=1` adds two radios at
+60 MHz, `WITH_88=1` at 88 MHz, `DIRECTION=rev` the other way) and prints a
+summary with the gain over one radio, in under two minutes.
 
 IP packets cross the 802.11 link: a TUN interface on each machine
 (10.80.11.1 on Machine 1, 10.80.11.2 on Machine 2), `wifi_tun_link.py` as TX
@@ -308,8 +308,8 @@ counting what arrives. `throughput_test.sh` runs both ends and a list of
 loads and prints one line per load:
 
 ```bash
-# 1 + 1 radios, 45 MHz (the single-radio limit here)
-RADIOS=1 RATE=45e6 LOADS="100" DUR=15 ./throughput_test.sh
+# 1 + 1 radios at the B210's maximum rate (RESULTS.md)
+RADIOS=1 RATE=61.44e6 LOADS="150" DUR=15 ./throughput_test.sh
 # 2 + 2 radios, 60 MHz (Machine 2's RX order and gains are the defaults)
 RADIOS=2 RATE=60e6 LOADS="100 140" ./throughput_test.sh
 # 80 MHz: drop the per-frame Python counter on the receiver
@@ -326,14 +326,19 @@ the TUN is removed when a run ends. A load above the link's capacity queues
 up in the flowgraph and is delivered after the sender stops, so the goodput
 at saturation is the capacity; below capacity `loss` is the decode loss.
 Logs go to `tput_logs/<TAG>/`. TX gain defaults to 0.8 up to 20 MHz and 0.9
-above, TX amplitude to 0.3 and 0.4 above 60 MHz; a 2-radio receiver on
-Machine 2 defaults to `RX_A=30DBC3D RX_B=30B56D6 RX_GAIN_PLAN=22,35`.
+above, TX amplitude to 0.3 (0.4 for two transmitting radios above 60 MHz);
+a 2-radio receiver on Machine 2 defaults to `RX_A=30DBC3D RX_B=30B56D6
+RX_GAIN_PLAN=22,35`, a 1-radio receiver to 30DBC3D at 22 dB on Machine 2 and
+30EDB63 at 35 dB on Machine 1.
 
 Capacity of a channel full of 1500-byte 64-QAM 3/4 frames (57 symbols plus
-preamble, 680 idle samples between frames): 41.7 Mb/s per 20 MHz, so 93.8 at
-45 MHz, 125 at 60 MHz and 167 at 80 MHz.
+preamble, 680 idle samples between frames): 41.75 Mb/s per 20 MHz, so 125.3
+at 60 MHz, 128.3 at 61.44 MHz (one B210's maximum) and 167.0 at 80 MHz.
 
 ### Reference results (2026-11-17, updated 2026-12-01)
+
+The latest full campaign, three runs per configuration with the versions
+tested, is in [RESULTS.md](RESULTS.md); the table below is the history.
 
 64-QAM 3/4, 1472-byte UDP payloads, patched gr-ieee802-11 unless noted.
 
@@ -343,7 +348,7 @@ preamble, 680 idle samples between frames): 41.7 Mb/s per 20 MHz, so 93.8 at
 | 1 + 1, 40 MHz | M1 → M2 | 82.75 (stock PHY ~40: one decoding thread) | 0.8 % (100) |
 | 1 + 1, 45 MHz | M1 → M2 | 92.5 (TX gain 0.9; 47 at 0.8) | 1.5 % (100) |
 | 1 + 1, 45 MHz | M2 → M1 | 90.3 | 3.9 % (100) |
-| 1 + 1, 50 MHz | M1 → M2 | fails (host / UHD) | |
+| 1 + 1, 50 MHz | M1 → M2 | failed then (host CPU, weak receiver); 104.2 with the code and receiver of 2026-12-01 (RESULTS.md) | |
 | 2 + 2, 40 MHz | M1 → M2 | 82.3 | 1.4 % (100) |
 | 2 + 2, 60 MHz | M1 → M2 | **118–121** (stock PHY 21: the receiver falls behind) | 0.0–0.7 % (140) |
 | 2 + 2, 60 MHz | M2 → M1 | **124.9** | 0.3 % (140), 0.8 % (100) |
